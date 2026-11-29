@@ -51,17 +51,23 @@ For this build, `/etc/modprobe.d/cmp-pcie-gen2.conf` contains one combined
 `NVreg_RegistryDwords` value:
 
 ```text
-RmForceEnableGen2=1;RMPcieLinkSpeed=0xF;RmForceDisableIomapWC=1;RMForceStaticBar1=1;RMPcieP2PType=1;CMPEnable80G=1
+RmForceEnableGen2=1;RMPcieLinkSpeed=0x15;RmForceDisableIomapWC=1;RMForceStaticBar1=1;RMPcieP2PType=1;CMPEnable80G=1
 ```
 
-`RMPcieLinkSpeed` is a maximum-speed allow-mask, and `0xF` is what a default install
-writes: it lets a card ask for what its own fuses allow, and the Gen3 -> E1 DevInit
-replay -> Gen4 sequence in `driver/dynfb/hooks/` is what actually initializes the PHY,
-per card, from that card's own PCIe speed fuses. Leaving the key unset is not equivalent —
-RM then fails `SET_PCIE_SPEED` with `NV_ERR_NOT_SUPPORTED` — and `0xF` on its own would
-let RM ask for a speed the link cannot train, which is why the mask and the per-card
-bring-up travel together. `--no-gen4` writes `0x1` instead, the value the GDS/P2PDMA
-baseline was validated with: RM is then not allowed above Gen2 on any card. The module
+`RMPcieLinkSpeed` is not a maximum-speed mask: `nvrm_registry.h` gives each generation
+its own two bits — `ALLOW_GEN2` [1:0], `ALLOW_GEN3` [3:2], `ALLOW_GEN4` [5:4], `ALLOW_GEN5`
+[7:6], `ALLOW_GEN6` [9:8], `LOCK_AT_LOAD` bit 31 — and every field takes 0 = default,
+1 = ENABLE, 2 = DISABLE. There is no value meaning "everything", and 3 is defined nowhere,
+so the `0xF` earlier builds wrote was a reserved value in the Gen2 and Gen3 fields with
+Gen4 left at the default, not the wide-open setting it looked like. What a default install
+writes now is `0x15`: ENABLE on Gen2, Gen3 and Gen4, default above. It says what RM may
+aim at; it does not say what the card can do — the card's own speed fuses and the slot
+above it still bound that, and the Gen3 -> E1 DevInit replay -> Gen4 sequence in
+`driver/dynfb/hooks/` is what actually initializes the PHY, per card, from that card's own
+PCIe speed fuses. Leaving the key unset is not equivalent —
+RM then fails `SET_PCIE_SPEED` with `NV_ERR_NOT_SUPPORTED`. `--no-gen4` writes `0x1`
+instead, the value the GDS/P2PDMA baseline was validated with: ENABLE on Gen2, the rest
+left to RM, so no card is aimed above the link the driver trains. The module
 also receives `NVreg_EnableResizableBar=1`, and `cmp_pcie_gen=0` unless `--no-gen4` left
 it out. Automatic fuse-based PCIe bypass was removed after a regression. The wide layout
 is on by default, so a card that takes the 80 GiB layout has `RMForceStaticBar1`

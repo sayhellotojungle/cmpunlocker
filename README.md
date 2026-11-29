@@ -403,9 +403,14 @@ that is also the cheaper first move when a card turns out not to boot wide.
 `CMPDynDebug=1` adds the register
 dumps. `--no-gen4`, or `CMPUNLOCKER_EXPERIMENTAL_GEN4=0`, leaves `cmp_pcie_gen` out of
 that same file, so the built-in `cmp_pcie_gen=2` pins every card at Gen2 as before, and
-lowers `RMPcieLinkSpeed` to `0x1` so RM is not allowed above the link the driver trains;
-with the switch on, `cmp_pcie_gen=0` asks each card for the speed its own fuses allow and
-`RMPcieLinkSpeed` is `0xF`, so RM agrees with the link the driver actually brings up.
+writes `RMPcieLinkSpeed=0x1`; with the switch on, `cmp_pcie_gen=0` asks each card for the
+speed its own fuses allow and the key is `0x15`. That key is one two-bit field per
+generation, not a max-speed mask — `nvrm_registry.h`: `ALLOW_GEN2` [1:0], `ALLOW_GEN3`
+[3:2], `ALLOW_GEN4` [5:4], each 0 = default, 1 = ENABLE, 2 = DISABLE — so `0x15` is
+"ENABLE up to Gen4" and `0x1` is "ENABLE Gen2, the rest is RM's". The `0xF` this repo used
+to write set the reserved value 3 in the Gen2 and Gen3 fields, which is why a card on a
+Gen3 board could sit at Gen2 with nothing wrong in the driver: RM had not been told Gen3
+was allowed. `verify.sh` decodes the live value and says so.
 `verify.sh` reports the layout each card ended up with, and
 [docs/BOOT-RECOVERY.zh-CN.md](docs/BOOT-RECOVERY.zh-CN.md) covers recovery.
 

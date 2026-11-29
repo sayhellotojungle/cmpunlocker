@@ -406,24 +406,29 @@ done
 # Keep one RegistryDwords option: separate modprobe entries can replace each
 # other. Rewrite it on every install so a later build without P2P removes the
 # static-BAR1/P2P settings. This must precede initramfs generation and modprobe.
-# RMPcieLinkSpeed is a MAX-speed allow-mask and the one PCIe knob RM itself
-# honours, so it has to agree with what the link code does.  0x1 is the value
-# verified with the GDS/P2PDMA host path on the reference rig: RM never asks for
-# more than the Gen2 link that pcie-gen2.patch and the early-boot retrain helper
-# produce.  0xF goes with the Gen4 bring-up (dynfb), which trains the link itself
-# and only on a card whose PCIe speed fuses allow it; on any other card RM would
-# ask for a speed the PHY cannot train.  Do not drop the key entirely:
-# SET_PCIE_SPEED then fails with NV_ERR_NOT_SUPPORTED.
+# RMPcieLinkSpeed is the one PCIe knob RM itself honours, so it has to agree with what
+# the link code does.  It is NOT a max-speed mask: nvrm_registry.h gives every
+# generation its own two bits, ALLOW_GEN2 [1:0], ALLOW_GEN3 [3:2], ALLOW_GEN4 [5:4],
+# GEN5 [7:6], GEN6 [9:8], plus LOCK_AT_LOAD at bit 31, and each field takes 0 = default,
+# 1 = ENABLE, 2 = DISABLE.  There is no value that means "everything", and 3 is not a
+# defined field value at all, so the old 0xF was writing the reserved value 3 into the
+# Gen2 and Gen3 fields and leaving Gen4 default: one step short of asking for nothing.
+# 0x15 is ENABLE on Gen2/Gen3/Gen4 and default above, the widest thing a card of this
+# generation can be asked for; RM still cannot exceed the card's own speed fuses or the
+# slot, both of which it reads for itself.  0x1 stays with the Gen2 pin: it ENABLEs Gen2
+# and leaves the rest to RM, which is the value verified with the GDS/P2PDMA host path
+# on the reference rig.  Do not drop the key entirely: SET_PCIE_SPEED then fails with
+# NV_ERR_NOT_SUPPORTED.
 # RmForceDisableIomapWC=1 and NVreg_EnableResizableBar=1 are required by the
 # GPUDirect-Storage / P2PDMA host path (verified on the reference rig).
-REGISTRY_SPEED="0x1"
+REGISTRY_SPEED="0x1"                    # Gen2 ENABLE, the rest left to RM
 MODULE_PARAMS=""
 if [[ "${ENABLE_GEN4}" -eq 1 ]]; then
     # cmp_pcie_gen=0 asks for whatever each card's own fuses allow, which is what
     # a box with both burned and soft-unlocked cards needs: the soft ones stay on
     # Gen2 and are never asked to train.  Set cmp_pcie_gen=2 here to keep every
     # card at Gen2, or 3/4 to ask every 0x20C2 for that speed.
-    REGISTRY_SPEED="0xF"
+    REGISTRY_SPEED="0x15"               # Gen2 + Gen3 + Gen4 ENABLE, nothing reserved
     MODULE_PARAMS="cmp_pcie_gen=0 "
 fi
 REGISTRY_DWORDS="RmForceEnableGen2=1;RMPcieLinkSpeed=${REGISTRY_SPEED};RmForceDisableIomapWC=1"

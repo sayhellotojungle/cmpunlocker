@@ -22,7 +22,10 @@ GPU2此前还报Falcon超时0x65和Xid140；WPR日志已显示80GiB。
 
 - 首版 PCIe 门控在三卡上均跳过 Gen2 强制；05/06 实际 Gen1，09 实际 Gen2且 GSP 初始化失败。
 - 修订版恢复强制后，用户在交换机看到三卡 Gen2，但主机无法进入系统。没有本次串口/控制台日志，不能断言是内核挂死、GPU 初始化阻塞或用户态服务失败。
-- 之前运行时 `/proc/driver/nvidia/params` 已确认 `RMPcieLinkSpeed=0xF` 生效。
+- 之前运行时 `/proc/driver/nvidia/params` 已确认 `RMPcieLinkSpeed=0xF` 确实被读到——但
+  这个值本身是错的：该键按代际各占 2 bit（`ALLOW_GEN2` [1:0]、`ALLOW_GEN3` [3:2]、
+  `ALLOW_GEN4` [5:4]，0=默认 1=ENABLE 2=DISABLE），`0xF` 是往 Gen2/Gen3 两个字段写未定义
+  值 3。默认安装现在写 `0x15`（Gen2/Gen3/Gen4 全 ENABLE）。
 - Booter 的错误码不能直接当作 RM SET_PCIE_SPEED 的返回码解释。
 - `0x280000000` = 10GiB；`0x1400000000` = 80GiB。此前交接中的容量换算错误已撤回。
 

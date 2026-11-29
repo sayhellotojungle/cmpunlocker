@@ -122,6 +122,21 @@ elif name == "curl":
 '''
 
 
+# nvrm_registry.h does not give RMPcieLinkSpeed one max-speed field: every generation
+# gets its own two bits — ALLOW_GEN2 [1:0], ALLOW_GEN3 [3:2], ALLOW_GEN4 [5:4], GEN5
+# [7:6], GEN6 [9:8], LOCK_AT_LOAD at 31 — and each field takes default, ENABLE or
+# DISABLE.  There is no value meaning "everything", and 3 is defined nowhere: the 0xF
+# this installer used to write was a reserved value in the Gen2 and Gen3 fields and a
+# default in Gen4, one step short of asking RM for nothing above Gen2.
+LINK_SPEED_DEFAULT, LINK_SPEED_ENABLE, LINK_SPEED_DISABLE = 0, 1, 2
+LINK_SPEED_RESERVED = 3
+
+
+def link_speed_fields(value):
+    """{generation: field} for a RMPcieLinkSpeed value, Gen2 through Gen6."""
+    return {gen: (value >> (2 * (gen - 2))) & 0x3 for gen in range(2, 7)}
+
+
 class P2PIntegration(unittest.TestCase):
     INSTALL_OPTIONS = ["--no-iommu", "--no-gen2-service", "--no-passthrough"]
 
@@ -249,14 +264,14 @@ class P2PIntegration(unittest.TestCase):
         P2P is the only part of this still behind a flag: a build that was not asked
         for one applies the base patch set and writes the module options that make the
         per-card unlock work — the wide layout allowed for a burned card, and a link
-        allow-mask high enough for a card whose speed fuses allow more than Gen2.
+        speed key that lets RM as far as Gen4 for a card whose speed fuses allow it.
         """
         events = self.successful_build()
         self.assertEqual(sum(e["cmd"] == "patch" for e in events), BASE_PATCHES)
         self.assertEqual((self.moddir / "p2p_enabled").read_text(), "off\n")
         self.assertEqual(self.conf.read_text(),
                          'options nvidia cmp_pcie_gen=0 NVreg_EnableResizableBar=1 '
-                         'NVreg_RegistryDwords="RmForceEnableGen2=1;RMPcieLinkSpeed=0xF;'
+                         'NVreg_RegistryDwords="RmForceEnableGen2=1;RMPcieLinkSpeed=0x15;'
                          'RmForceDisableIomapWC=1;CMPEnable80G=1;CMPEnableHbmPm=1"\n')
         self.assertFalse(any(e["cmd"] == "patch" for e in self.successful_build("")))
 
@@ -271,15 +286,46 @@ class P2PIntegration(unittest.TestCase):
         """80 GiB and Gen4 are on for an install that was told nothing.
 
         Neither key is a claim about a particular card.  CMPEnable80G lets a card that
-        reports the hidden FBP pair program the wide layout, and RMPcieLinkSpeed is only
-        a ceiling: cmp_pcie_gen=0 asks each card for what its own speed fuses allow, so a
-        soft-unlocked card still trains Gen2.  A default install is therefore the answer
-        for a box of mixed cards, which is why these are defaults and P2P is not.
+        reports the hidden FBP pair program the wide layout, and RMPcieLinkSpeed only
+        tells RM which speeds it may aim at: cmp_pcie_gen=0 asks each card for what its
+        own speed fuses allow, so a soft-unlocked card still trains Gen2.  A default
+        install is therefore the answer for a box of mixed cards, which is why these are
+        defaults and P2P is not.
         """
         conf = self.installer_conf()
         self.assertIn("CMPEnable80G=1", conf)
-        self.assertIn("RMPcieLinkSpeed=0xF", conf)
+        self.assertIn("RMPcieLinkSpeed=0x15", conf)
         self.assertIn("cmp_pcie_gen=0", conf)
+
+    def test_the_link_speed_key_leaves_no_field_reserved(self):
+        """One two-bit field per generation, and 3 means nothing.
+
+        Read as a max-speed mask, 0xF looks like the widest setting and is the opposite:
+        nvrm_registry.h defines 0 as default, 1 as ENABLE and 2 as DISABLE per
+        generation, so 0xF was a reserved value in the Gen2 and Gen3 fields and a
+        default in Gen4.  A card on a Gen3 board then had RM itself refusing to aim
+        above Gen2, which is a thing the driver's own retrain cannot talk it out of.
+        Both spellings the installer writes are checked field by field, so the next
+        person to widen or narrow this key has to pick defined values.
+        """
+        for options in ([], ["--no-gen4"]):
+            conf = self.installer_conf(*options)
+            written = re.search(r"RMPcieLinkSpeed=0x([0-9a-f]+)", conf)
+            self.assertIsNotNone(written, "no link speed key in %r" % conf)
+            fields = link_speed_fields(int(written.group(1), 16))
+            self.assertNotIn(LINK_SPEED_RESERVED, fields.values(),
+                             "%s: %r" % (options or ["default"], fields))
+            self.assertEqual(fields[2], LINK_SPEED_ENABLE,
+                             "%s: Gen2 has to be asked for by name" % (options or ["default"],))
+        on = link_speed_fields(int(re.search(r"RMPcieLinkSpeed=0x([0-9a-f]+)",
+                                             self.installer_conf()).group(1), 16))
+        off = link_speed_fields(int(re.search(r"RMPcieLinkSpeed=0x([0-9a-f]+)",
+                                              self.installer_conf("--no-gen4")).group(1), 16))
+        # With the ladder compiled in, the generations the ladder can be asked to walk
+        # have to be open on the RM side too; without it, Gen3 stays RM's decision.
+        self.assertEqual(on[3], LINK_SPEED_ENABLE, "Gen3 left to the default with --gen4 on")
+        self.assertEqual(on[4], LINK_SPEED_ENABLE, "Gen4 left to the default with --gen4 on")
+        self.assertEqual(off[3], LINK_SPEED_DEFAULT, "--no-gen4 opened Gen3 as well")
 
     def test_no_80g_drops_the_key_and_the_build_cache_notices(self):
         """Backing the wide layout out is a rebuild, not just a dropped key.
