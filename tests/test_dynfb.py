@@ -217,6 +217,21 @@ class DynfbFiles(unittest.TestCase):
         # buyer.
         self.assertIn("link already there", read(DYNFB / "hooks" / "nv_gen4.c"),
                       "a link at its target does not get walked")
+        # The booter's Gen2 clamp (XVE_OVR=0x6) has to come off on every path.  While it
+        # is in place the PHY is pinned to 5 GT/s and the card refuses the ask whatever
+        # LNKCTL2 says at either end, so a write skipped by an LTSSM poll that timed out
+        # is a refusal the retries cannot get past - which is the shape of the field
+        # report with six identical "Gen3 rung not held" lines on a board that advertises
+        # 8 GT/s.  Shape, not prose: at the function's own indent rather than nested.
+        clamp = [ln for ln in body.split("\n") if "writel(0x8U, bar0 + 0x8872c)" in ln]
+        self.assertEqual(len(clamp), 1, "exactly one thing takes the booter's clamp off")
+        self.assertTrue(clamp[0].startswith("    writel("),
+                        "the booter's Gen2 clamp comes off unconditionally")
+        # And the refusal says whether that is the reason, because nothing else on that
+        # box can tell a pinned PHY from a board that cannot carry 8 GT/s.
+        refused = body.find("held = trained")
+        self.assertIn("XVE_OVR=0x", read(DYNFB / "hooks" / "nv_gen4.c")[rung_guard:refused],
+                      "a refused rung reports the state of the booter's Gen2 clamp")
 
     def test_the_phy_init_block_is_replayed_exactly_once(self):
         """Two copies of the E1 block cannot add up to a faster link.

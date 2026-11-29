@@ -31,8 +31,12 @@
  * the E1 value (0x060711b2) and the rate field back at Gen2, and the pass that
  * mattered replayed nothing.  The verified bring-up logs its one pass starting from
  * the VBIOS state (CYA 0x060731b2) and ending at LnkSta 0x1104.
- * The Gen2 clamp the booter applies (XVE_OVR=0x6) is not in the way: this overwrites
- * it with 0x8 on the way through.
+ * The Gen2 clamp the booter applies (XVE_OVR=0x6) is not in the way: Phase A takes it
+ * off (0x8) before it asks for anything, and takes it off on every path rather than only
+ * when the LTSSM was caught idle, because a clamp still in place is a refusal no amount
+ * of retrying can get past.  What that register holds after the attempt is printed on
+ * the rung's own refusal line, so a board that never leaves Gen2 says which of the two
+ * reasons it has.
  *
  * The target is decided per card from the card's own PCIe speed fuses, which is
  * what LNKCAP2's Supported Link Speeds Vector reports, so a soft-unlocked card in
@@ -367,10 +371,16 @@ nv_cmp170hx_gen3_step(void __iomem *bar0)
     {
         writel(dlmgr, bar0 + 0x8b8c0);
     }
-    if ((v != 0xffffffffU) && ((v & 0x1fU) == 0))
-    {
-        writel(0x8U, bar0 + 0x8872c);
-    }
+
+    // The booter's Gen2 override comes off whether or not the LTSSM was caught in a
+    // state worth acting on.  With XVE_OVR still at 6 the PHY is clamped to 5 GT/s, and
+    // then the Gen3 ask that follows is refused no matter what LNKCTL2 says at either
+    // end of the link: a clamp left in place by a poll that timed out is the one failure
+    // this walk cannot retry out of, and it is the shape the field report has - six
+    // identical refusals on a board whose root port advertises 8 GT/s, on a host whose
+    // boot log shows the booter's 0x6 in place at init.  0x8 is what the verified bench
+    // path writes, so on the boards where the poll did land nothing here changes.
+    writel(0x8U, bar0 + 0x8872c);
 }
 
 static void
@@ -473,9 +483,9 @@ nv_cmp170hx_gen4_post(nv_state_t *nv)
 
     NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
                   "CMP Gen%u: start fuses=Gen%u port=Gen%u LC0=0x%08x CYA=0x%08x "
-                  "PL=0x%08x CE4=0x%08x\n",
+                  "PL=0x%08x CE4=0x%08x OVR=0x%08x\n",
                   target, fused, partner, readl(bar0 + 0x8c040), readl(bar0 + 0x8c2c0),
-                  readl(bar0 + 0x8c1c0), readl(bar0 + 0x88ce4));
+                  readl(bar0 + 0x8c1c0), readl(bar0 + 0x88ce4), readl(bar0 + 0x8872c));
 
     for (attempt = 1; attempt <= tries; attempt++)
     {
@@ -509,8 +519,9 @@ nv_cmp170hx_gen4_post(nv_state_t *nv)
         {
             NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
                           "CMP Gen%u: Gen3 rung not held (LnkSta=0x%04x "
-                          "port LnkSta=0x%04x, port fuses Gen%u)\n",
-                          target, link_status, partner_status, partner);
+                          "port LnkSta=0x%04x, port fuses Gen%u, XVE_OVR=0x%08x)\n",
+                          target, link_status, partner_status, partner,
+                          readl(bar0 + 0x8872c));
             if ((trained < 0) || ((partner != 0) && (partner < 3)))
             {
                 // Config space is gone, or the board above the card does not do
