@@ -93,42 +93,72 @@ CMP SKU 的身份认知，驱动改 `LnkCap` 无效。ECC 计数被补丁清零�
 显存健康。
 
 实现只有一处：`driver/dynfb/hooks/nv_gen4.c`（Phase A Gen3 台阶 → Phase B E1
-重放 → Phase C 配置空间重训），在 driver post-init **只跑一次**。目标按卡取：读
-自己的 `LNKCAP2` Supported Link Speeds Vector，只软解的卡报 Gen2 因而完全不进这条
+重放 → Phase C 配置空间重训），挂在 driver post-init。目标按卡取：读自己的
+`LNKCAP2` Supported Link Speeds Vector，只软解的卡报 Gen2 因而完全不进这条
 路径；GSP 期那条 Gen2 钳制照旧写，本序列会用 `XVE_OVR=0x8` 盖掉它。
+
+**每一级台阶都向链路两端索取，并在两端确认。** `nv_cmp170hx_retrain_gen2()` 在
+本序列前两行把上游口 `LNKCTL2` 目标速率写成 Gen2，本卡单方面抬到 Gen3 并不等于链路
+抬到 Gen3：Phase A 之后会用一次「两端同时抬到 Gen3」的重训把这一台阶踩实，双端
+`LnkSta` 都读到 8 GT/s 才继续，并留 250ms 让链路静置，再把 E1 块写进一个真的在
+8 GT/s 跑的 PHY。E1 块本身可能把链路踢下 Recovery，所以写完还会再确认一次，掉了就
+重新补这一台阶，再抬目标代际。上游口自己的速度向量也读出来打进日志：卡能请求多高与
+板子给多高是两件事，日志要能区分是哪一端封顶。
 
 退路按 `LnkSta` 实际训练到的代际收口。达到目标即收口；未达目标但链路已稳定在 Gen3 时
 保持 Gen3，并同时改写两端 `LNKCTL2` 目标与本卡 `LINK_CONFIG_0`/`PL_LINK_RATE` 速率字段
 为 Gen3，使后续重训不再追索该链路已证明无法达到的速率。仅当 Gen3 也无法保持时，调用
 `nv_cmp170hx_retrain_gen2()` 退回 Gen2。
 
-这条下限同样约束回退本身：目标代际被拒、链路没有报出 Gen2 以上的速率时，先用配置空间把
-Gen3 单独索取一次（两端 `LNKCTL2` 加 Retrain），拿到了就收口在 Gen3，拿不到才走 Gen2
-配方。此前递出去的唯一请求是目标代际，也就是说 Gen2 之上从来没有哪一级被单独索取过、
-被单独拒绝过，而「主板是 Gen3、卡最后停在 Gen2」的现场就是这个形状：只请求了 Gen4，
-均衡被拒，链路回到 VBIOS 留下的 5 GT/s，于是直接交回 Gen2 配方。能承载 8 GT/s 的板子
-不该待在 5 GT/s。这一问最坏多付一次重训的轮询预算（40 次 × 50ms，链路通常在头几次就
-落位），换来的是一条 Gen3 链路；上机看 `dmesg` 里的 `asking for Gen3 before the Gen2
-recipe` 与随后的 `CMP Gen3: settled`，两行都在而 `LnkSta` 是 `0x1103`，就是这块板子的
-正常答案。
+这条下限同样约束**回退本身**：本趟在双端确认过的最高一级记在 `held` 里，后面更高的那一代
+目标索取失败、把链路一起拖到 Gen2 时，先按记下的那一级重写速率字段并重训收口，而不是把卡
+交回 Gen2 配方——板子已被实测能承载低一级，高一级被拒绝说明不了低一级。用户主板是 Gen3、
+卡熔丝允许 Gen4 时，落到 Gen2 就是这么来的：Phase A 双端确认过 8 GT/s，Phase C 的
+16 GT/s 均衡被拒后链路回到 5 GT/s，旧逻辑便一路回退到 Gen2。放弃这一级只有两种理由：再次
+索取时被链路拒绝，或配置空间不再应答（后者不再补任何重训）。
 
-`LnkSta` 读到 `0xffff` 既不算速率也不算拒绝：重训的几百毫秒内配置读会返回全 1，而
-`pcie_capability_read_word()` 报成功；`0xffff` 的速度字段是 `0xf`，「已训练到 Gen15」
-正好通过「重训是否成功」那条 `>=` 判据，于是链路还在 Recovery 里就被判定为已达到速率，
-接着写入编码中没有对应值的目标速率与速率字段。现在这种情况按「未报速」处理，继续轮询。
+`LnkSta` 读到 `0xffff` 既不算速率也不算拒绝：重训的几百毫秒内配置读会返回全 1，
+而 `pcie_capability_read_word()` 报成功；`0xffff` 的速度字段是 `0xf`，「已训练到 Gen15」
+能通过与阶梯上所有 `>=` 判据，于是链路还在 Recovery 里就被判定为台阶已达，接着写入编码中
+没有对应值的目标速率与速率字段。上游口的全 1 原本就无害（15 在取小之后不会胜出），所以
+只有本卡这一端需要往回收。
 
 依据：`LNKCAP2` 表示该卡被熔丝允许的最高代际，不表示该主板链路能够达到的代际，两者可以
 不一致，分层回退即针对该情况。达到 Gen4 时收口在 Gen4，链路只支持到 Gen3 时收口在 Gen3，
 不将已稳定训练的 8 GT/s 降回 5 GT/s。台架 2026-11-18 两次冷启动均达到最高档
 （`link trained (LnkSta=0x1104)`，上游桥 `0x2104`），Gen3 一档为回退路径，本机未触发。
-`verify.sh` 的判据为 Gen2 下限、高于下限的代际按实测报告，因此 Gen3 与 Gen4 均判为通过。
+`verify.sh` 的判据为 Gen2 下限、高于下限的代际按实测报告，因此 Gen3 与 Gen4 均判为通过；
+熔丝允许 Gen4 而链路低于 Gen4 的卡会额外标 `Gen4 missed`，这是提示不是失败，`dmesg`
+里的 `CMP Gen` 行会说明是没被索取过还是索取被拒。
 
-「只跑一次」这一约束由 2026-11-18 的上机实验确定：曾在 GSP bootstrap 再放一份同样的序列，结果
-进 nv.c 时 `CYA_0` 已是 E1 的值 `0x060711b2`、而 RM 自己的 PCIe init 已把
-`LINK_CONFIG_0` 改回 Gen2，于是真正那趟重放「写回读到的值」、没有产生均衡边沿。已验证
-的参考实现只跑一次，日志从 VBIOS 状态起步（`CYA=0x060731b2`）并以 `LnkSta=0x1104`
-收口。这条「只有一份」的不变量由 `tests/test_dynfb.py` 检查：E1 的 `CYA_0` 值只允许
-出现在一个载荷里。
+「只有一份」这条不变量的准确含义是**只有一份实现**，不是只走一趟。GSP bootstrap 那次
+实验（2026-11-18）证明的是：在另一处再放一份、中间被 RM 自己的 PCIe init 改回 Gen2，
+真正那趟就会「写回读到的值」、没有产生均衡边沿。因此 `cmp_pcie_retries`（默认 1，钳制在
+0-4）允许在同一处把整条阶梯再走一遍，重走前会先把 `CYA_0` bit13 置回去——`0x060731b2`
+（VBIOS）与 `0x060711b2`（A100 DevInit 之后）的实测差值就是这一位，不置回去第二趟就只是
+在复述第一趟留下的字。该不变量由 `tests/test_dynfb.py` 检查：E1 的 `CYA_0` 值只允许出现在
+一个载荷里，且边沿重新武装必须排在 E1 重放之前。
+
+时序代价要算清楚，因为这段跑在驱动 init 里、持着 RM 的 API 锁：双端已在目标代际直接返回
+（热重启或 BIOS 自己训练到位的机器不付任何代价）；需要走阶梯时，等 Gen3 的预算是 600ms
+（Gen3 无均衡握手），等目标代际的预算是 2s（16 GT/s 要走完均衡各阶段），中间还有 250ms
+静置与 100ms 落位。成功一趟约 0.5 秒，拒绝的链路每趟最多约 3 秒，`cmp_pcie_retries` 的
+上限就是把最坏情况钉在这里。踩过某一级又被更高一级拒绝的机器再多付一次收口重训，预算同
+Gen3 的 600ms：这 600ms 买回来的是 Gen3 链路，而不是把卡丢回 Gen2。
+
+### 为什么台阶必须两端同时抬（AMD root port）
+
+台架的卡挂在 PEX880xx 交换芯片下游口，那种口对「只有卡单方面改速率字段」的重训不敏感，
+所以单边版本的 Phase A 在台架两次冷启动都能收口在 Gen4。EPYC 服务器（卡 `41:00.0`，
+上游 `40:03.1` AMD root port，驱动 615.71.09）不掩盖这件事：root port 遵守写进它
+`LNKCTL2` 的目标速率，而前一步 Gen2 重训刚把它钉在 Gen2，于是链路停在 5 GT/s，E1 重放
+打在还没离开 5 GT/s 的 PHY 上，Phase C 的 5→16 GT/s 直跳按已知规律失败，本次开机被
+`nv_cmp170hx_retrain_gen2()` 钉回 Gen2。当时现场是用一个 companion unit 补救：先带
+`cmp_pcie_gen=3` 与每卡 `RMPcieLinkSpeed=0x5` 重载一次驱动，双端确认 8 GT/s 后再按原
+配置重载一次，40 秒左右双端 16 GT/s。它真正提供的是「Gen4 那一趟从已收口的 8 GT/s
+起步」，而不是重载本身——两端同时抬的 Gen3 台阶就是把这一件事搬回驱动里，companion
+unit 不再必需（留着也无害：卡已在 Gen4 时它会直接退出）。台架侧的行为未变，EPYC 侧的
+效果需在真机以 `dmesg | grep 'CMP Gen'` 与双端 `LnkSta` 复核。
 
 总开关默认打开（写 `cmp_pcie_gen=0` 并把 `RMPcieLinkSpeed` 抬到 `0xF`），
 `--no-gen4`（等同 `CMPUNLOCKER_EXPERIMENTAL_GEN4=0`）才是把每张卡钉在 Gen2，与本特性
@@ -136,6 +166,13 @@ recipe` 与随后的 `CMP Gen3: settled`，两行都在而 `LnkSta` 是 `0x1103`
 `CMP Gen3: settled (LnkSta=0x1103)` 与 `falling back to Gen2`，以及 `lspci -vv` 的
 `LnkSta`：`nvidia-smi` 的 `pcie.link.gen.max` 只是 GSP 的身份认知（抬到 `0xF` 后它
 确实会随着变成 4，但判链路仍以 `LnkSta`/sysfs 为准）。
+
+现场报「主板是 Gen3、卡最后停在 Gen2」时，这几行就是分诊表：没有 `CMP Gen` 行而只有
+`CMP: staying on Gen2`，是卡自己的熔丝只到 Gen2（软解卡），板子给多高都无关；
+`Gen3 rung not held ... port fuses Gen2` 是紧邻上游口被 BIOS 钉在 Gen2；
+`Gen3 was held at both ends before Gen4 was refused; settling on Gen3` 后跟
+`settled`，是本轮修的那条路——Gen3 拿到并留在 Gen3；仍打印 `falling back to Gen2`，
+才说明这块板子连 8 GT/s 都没接住。收口这条分支台架未触发，需在那台 EPYC 上复核。
 
 ## 开机链路重训服务的作用范围与移除依据
 

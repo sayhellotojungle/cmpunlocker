@@ -103,9 +103,10 @@ class DynfbFiles(unittest.TestCase):
         so it is checked rather than asserted.
         """
         body = masked(read(DYNFB / "hooks" / "nv_gen4.c"))
-        # Definition, the ask at the fused target, and the retrain inside the settle:
-        # two passes at most, and the second only after a partial.
-        self.assertEqual(body.count("nv_cmp170hx_link_retrain("), 3)
+        # Definition, the Gen3 rung, that rung again if the E1 block dropped the
+        # link, the ask at the fused target, and the retrain inside the settle.  Every
+        # one of them is a rung of the ladder, not a retry.
+        self.assertEqual(body.count("nv_cmp170hx_link_retrain("), 5)
         guard = body.find("if (trained >= 3)")
         fallback = body.find("fallback:")
         hammer = body.find("nv_cmp170hx_retrain_gen2(nv);")
@@ -116,7 +117,7 @@ class DynfbFiles(unittest.TestCase):
         # would train Gen3 and then hammer it back down two lines later.
         self.assertIn("goto done", body[guard:fallback])
         # A link left at Gen3 must not still be told to chase Gen4 on every future
-        # retrain, so the branch goes through the settle and the settle is what
+        # retrain, so the branch has to go through the settle, and the settle is what
         # rewrites the card's own rate fields to the trained speed.
         self.assertIn("nv_cmp170hx_link_settle(", body[guard:fallback])
         settle = body[body.find("nv_cmp170hx_link_settle(struct pci_dev"):]
@@ -124,45 +125,98 @@ class DynfbFiles(unittest.TestCase):
         self.assertIn("0x8c1c0", settle, "PL_LINK_RATE goes to the trained speed")
         self.assertIn("0x8c040", settle, "and so does the LINK_CONFIG_0 rate field")
 
-    def test_the_gen2_recipe_waits_for_an_explicit_gen3(self):
-        """A Gen3 board with a Gen4-fused card does not belong on Gen2.
+    def test_a_held_rung_is_not_given_back_by_the_gen2_fallback(self):
+        """The floor is the highest rung the walk stood on, not Gen2.
 
-        Reported from the field as "the board is Gen3 and the card ends up Gen2".  The
-        only request this hook sent was for the fused target, Gen4; the 16 GT/s
-        equalisation is refused, the link comes back at the speed the VBIOS left it at,
-        and the first version of this walked straight into the Gen2 recipe.  Nothing
-        above Gen2 had been refused, because nothing above Gen2 had been asked for on
-        its own terms.  The rung below the target gets that ask first.
+        Reported on a Gen3 board: the card's fuses allow Gen4, so the hook aims Phase C
+        at Gen4, the 16 GT/s equalisation is refused and the link comes back at 5 GT/s,
+        and the first version of this fell through to the Gen2 recipe.  It had confirmed
+        8 GT/s at both ends twice in that same walk.  The board was measured to carry
+        Gen3, the refuse says nothing about that rung, and dropping to Gen2 is the same
+        bandwidth thrown away for no safety the bench measurement was written against.
         """
         body = masked(read(DYNFB / "hooks" / "nv_gen4.c"))
+        rung_held = body.find("held = trained;")
+        e1 = body.find("0x060711b2")
         fallback = body.find("fallback:")
         hammer = body.find("nv_cmp170hx_retrain_gen2(nv);")
-        ask = body.rfind("nv_cmp170hx_link_settle(gpu, upstream, bar0, 3,")
-        self.assertGreater(ask, 0, "the rung is asked for by name")
-        self.assertLess(ask, fallback, "before the Gen2 path, not after it")
-        self.assertGreater(hammer, ask)
+        # The rung is recorded where it is confirmed, before the PHY-init block, or the
+        # fallback has nothing to settle on.
+        self.assertGreater(rung_held, 0, "the confirmed rung is recorded")
+        self.assertLess(rung_held, e1, "recorded when it is stood on, not after the aim")
+        tail = body[fallback:hammer]
+        self.assertIn("if (held >= 3)", tail,
+                      "the fallback looks at the rung before handing the card to Gen2")
+        self.assertIn("nv_cmp170hx_link_settle(", tail,
+                      "and it settles the link there rather than merely hoping")
+        # A card whose config space stopped answering gets no further retrain, and a
+        # link that refused the speed it had just trained is not owed another aim.
+        self.assertEqual(body.count("held = 0;") - body.count("int held = 0;"), 2,
+                         "both paths that invalidate the rung say so")
 
     def test_an_all_ones_link_status_is_not_a_trained_speed(self):
         """A card that reads 0xffff did not report Gen15.
 
         During the few hundred ms a retrain takes, config space reads answer all-ones
-        and pcie_capability_read_word() reports success.  0xffff & PCI_EXP_LNKSTA_CLS
-        is 0xf, which passes the `>= gen` test that decides whether the retrain worked,
-        so a read taken mid-Recovery was reported as the speed reached and the next
-        writes went to a target speed and rate fields whose encodings have no value
-        above Gen4.
+        and pcie_capability_read_word() reports success.  0xffff & PCI_EXP_LNKSTA_CLS is
+        0xf, which passes every `>= gen` test in the walk, so a read taken mid-Recovery
+        was reported as the rung reached: the walk then declared success while the link
+        was still at 5 GT/s and wrote a target speed and rate fields the encodings have
+        no value for.  The partner's all-ones was harmless, because 15 never wins a
+        min(); only the card's own end needed taking back.
         """
         body = masked(read(DYNFB / "hooks" / "nv_gen4.c"))
-        retrain = body[body.find("nv_cmp170hx_link_retrain(struct pci_dev"):]
-        retrain = retrain[:retrain.find("\n}")]
-        unreadable = retrain.find("if (*status == 0xffffU)")
-        self.assertGreater(unreadable, 0, "the all-ones read is taken back")
-        self.assertLess(unreadable, retrain.find("PCI_EXP_LNKSTA_CLS"),
+        speed_fn = body[body.find("nv_cmp170hx_link_speed(struct pci_dev"):]
+        speed_fn = speed_fn[:speed_fn.find("\n}")]
+        unreadable = speed_fn.find("if (*status == 0xffffU)")
+        self.assertGreater(unreadable, 0, "the card's all-ones read is taken back")
+        self.assertLess(unreadable, speed_fn.find("PCI_EXP_LNKSTA_CLS"),
                         "before the speed field is read out of it")
-        self.assertIn("continue;", retrain[unreadable:],
-                      "and it is polled again rather than believed")
-        self.assertIn("int trained = 0;", retrain,
-                      "so the returned speed is a named one, not whatever was last read")
+        self.assertIn("return 0;", speed_fn[unreadable:],
+                      "and it is reported as no speed, not as the slowest one")
+
+    def test_the_gen3_rung_is_asked_of_both_ends_before_the_phy_init_block(self):
+        """The first rung has to be a rung the partner is standing on too.
+
+        Measured on an EPYC server (card 41:00.0 on root port 40:03.1): the pass
+        that raised only the card's own rate fields left the link at 5 GT/s, because
+        the Gen2 retrain two lines earlier had pinned the port's target speed to
+        Gen2 and an AMD root port honours that.  The E1 block then replayed onto a
+        PHY that was still at 5 GT/s, the 5 -> 16 GT/s request missed, and the card
+        was left on Gen2 for the uptime; the companion unit that appeared on that
+        host worked because its second pass started from a link settled at 8 GT/s.
+        So the Gen3 rung is asked of both ends, confirmed at both ends, and sits
+        before the E1 block rather than beside it.
+        """
+        body = masked(read(DYNFB / "hooks" / "nv_gen4.c"))
+        e1 = body.find("0x060711b2")
+        rung = body.find("nv_cmp170hx_link_retrain(gpu, upstream, 3,")
+        self.assertGreater(rung, 0, "the Gen3 rung is a retrain, not a register write")
+        self.assertLess(rung, e1, "8 GT/s first, the PHY-init block second")
+        # Both ends: the slower port is what the link reports, so the rung is only
+        # taken as held when the port above the card says 8 GT/s too.
+        self.assertIn("upstream, PCI_EXP_LNKSTA", body[:rung],
+                      "the rung's confirmation reads the partner's link status")
+        rung_guard = body.find("if (trained < 3)")
+        self.assertGreater(rung_guard, rung, "the rung's own answer is looked at")
+        self.assertLess(rung_guard, e1, "and E1 is not replayed onto a link that missed it")
+        # A second walk of the ladder has to re-arm the equalisation edge, or it
+        # writes back the CYA_0 value the first walk left there.  The GSP-bootstrap
+        # copy failed for exactly that reason.
+        edge = body.find("writel(v | CMP_CYA0_PHY_INIT_EDGE")
+        self.assertGreater(edge, 0, "the retry has to produce an edge, not a restate")
+        self.assertLess(edge, e1)
+        self.assertIn("cmp_pcie_retries", body, "and the retry count is an operator's knob")
+        # The E1 block is programmed while the link is up, so it can be what drops
+        # the link; the hook looks again rather than assuming the rung held.
+        self.assertIn(
+            "nv_cmp170hx_link_speed(gpu, upstream, &link_status, &partner_status) < 3",
+            body, "the rung is re-checked after the PHY-init block, not just before it")
+        # And a card already at its target is left alone: a warm reboot can train the
+        # link without this hook, and retraining a working link is a cost with no
+        # buyer.
+        self.assertIn("link already there", read(DYNFB / "hooks" / "nv_gen4.c"),
+                      "a link at its target does not get walked")
 
     def test_the_phy_init_block_is_replayed_exactly_once(self):
         """Two copies of the E1 block cannot add up to a faster link.
