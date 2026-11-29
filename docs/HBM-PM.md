@@ -38,7 +38,10 @@ and 35.9 W against 51.2 W and 49.5 W**, on the policy rather than by hand, holdi
 39 seconds of a 40-second window. It costs, when the judgement is wrong and nothing wakes the card, a
 request that takes about twice as long and comes back with an uncorrected ECC count unmoved; the
 worst measured case is in "The resident card that stays down", and it is the reason the judgement is
-allowed to be made at all.
+allowed to be made at all. One cost is above that, and it belongs to the hardware handshake rather
+than to the judgement: a release of the framebuffer stop that does not take leaves GSP-RM without a
+route to its own memory, and the card needs a GPU reset. What bounds it is in
+[How it fails](#how-it-fails).
 
 That upstream has two halves, and this page is about only one of them. The HBM clock policy
 below is its memory-PLL path; the other half adds an idle performance level — a P8 row — to the
@@ -102,14 +105,24 @@ NVIDIA's own HBM clock-switch path, run from the host:
 5. Force one refresh by software, release the fence, and clear the stop request.
 
 Going back up is the same sequence with the saved values, and it happens on the next sample
-that sees traffic. If the way back fails, the module gives up on that card: one `KERN_EMERG`
-line carrying the two handshake registers, no further MMIO to it, and no more samples. The
-port this came from kept the stop held instead, reasoning that a card on an unknown memory
-clock is worse than a card out of service; the card that started holding a stop at 11:16 was
-needing a reset by 11:21, and the 24814 failed release attempts it took to get there are the
-argument against that reasoning. An unknown PLL is a card the next driver reload fixes. A
-framebuffer nobody can start is a card the reboot operator fixes, and the retrying is what
-turned one into the other.
+that sees traffic. It is the direction that can cost the card rather than the clock: a stop that
+is still held leaves GSP-RM without a route to its own memory, its RPCs start timing out, and the
+card ends up needing a reset. So the way back waits with the same graded patience the stop does —
+a millisecond of spinning at the request word, then about two hundred milliseconds of sleeping
+with the clear re-asserted on every round — and a failure is reported as whichever of the two
+handshake words stopped moving. The request word is a level, merged across every holder of the
+stop, and this module shares it with firmware: it can say the stop has not been released, and it
+cannot say that it never will be. A release that fails anyway takes the card out of the
+governor's hands and leaves the release owed — six further attempts on a bounded ladder, after
+which a GPU reset is what remains. See [How it fails](#how-it-fails).
+
+That is also why a failed release is not retried once per poll, and why the port this came from
+has that branch removed: it kept the stop held after a failed release, reasoning that a card on an
+unknown memory clock is worse than a card out of service, and against the alternative that is
+backwards. An unknown PLL is a card the next driver reload fixes; a framebuffer nobody can start
+is a card the operator fixes with a reset. Holding one, and retrying the release every 20 ms for
+five minutes against a card that could no longer answer, is what produced 24814 attempts and one
+rate-limited log line per 30 s.
 
 The idle decision is taken from two sources that are not allowed to take each other's word,
 because the one this feature used to have was measured failing at it.
@@ -193,10 +206,17 @@ mode=auto enable=1 idle_ms=1000 poll_ms=20 lease_ms=3000 idle_ndiv=20 idle_pldiv
 `busy` means the card is at the clock it booted with, `idle` that it is at the target, and
 `fb-stopped` that this module is holding the framebuffer path out of service. On its own that
 is a transition in progress. Next to `halted` it is the state to act on: the module asked for
-the stop, could not get it back, and has stopped touching that card until the module is
-reloaded; see [How it fails](#how-it-fails). The two handshake registers are printed on every
-card line as `fb`, and repeated in the `KERN_EMERG` line, because they are the only values that
-say which side of the handshake stopped answering.
+the stop, could not get it back, and has taken that card out of the governor's hands; see
+[How it fails](#how-it-fails). `halted` says which kind of halt it is, and the two kinds want
+different things of a reader. `halted release owed 3/6` means the release is still being asked
+for, on a ladder of 1 s, 2 s, 5 s, 10 s, 30 s, 30 s, and a card that gives its framebuffer back is
+un-halted and read again from its own registers. A bare `halted` means the ladder is spent or the
+stop was never this module's, and nothing will change until the card is reset — and a reset
+returns the card to the driver without lifting the halt, so that card serves traffic at its busy
+clock until the module is reloaded, which costs the saving and not the GPU. The two handshake
+registers are printed on every card line as `fb`, and repeated in the `KERN_EMERG` line, because
+they are the only values that say which side of the handshake stopped answering: the stopped pair
+is `0x3ffffc04/0x50140c` against the running `0x3ffffc00/0x501408`, one bit apart on both words.
 
 `counters` is the set of GSP-RM's activity counters this card lets the governor read, `active`
 is which of them moved during the last sample, and `deltas` is the largest single-sample
@@ -245,7 +265,8 @@ unleased card answers `-EAGAIN` every 20 ms, and counting attempts made that fie
 thirty seconds in which nothing happened. `errors` is the hardware not confirming something the
 module wrote, and it is the number that should stay at zero. It is counted per attempt on purpose,
 because a card that was retrying a dead framebuffer for five minutes finished at `errors 24814`,
-and a number that climbs there is the alarm whether it arrives one at a time or forty a second. The
+and a number that climbs there is the alarm whether it arrives one at a time or forty a second.
+Six is what a failed release costs now, one per rung of the ladder that replaced those 24814. The
 last reason is printed at the end of the line, and the reasons worth knowing:
 
 | Reason | What it means |
@@ -263,7 +284,7 @@ last reason is printed at the end of the line, and the reasons worth knowing:
 | `idle transition waiting out the backoff after a failed one` | A transition failed recently and the governor is not hammering the card for one. The value is the current backoff in ms; it doubles up to 5 s and resets as soon as the card is seen working. |
 | `waiting for GFW boot` | The card's firmware is not far enough along for a clock switch to be safe. Normal at boot and after a driver reload. |
 | `FB stop ACK timeout` | The framebuffer did not acknowledge the stop. The stop request is withdrawn, the PLL is never touched, and the card goes on its backoff. |
-| `fb resume ACK timeout`, `fb resume request stuck` | Shown as `halted` on the card line and as one `KERN_EMERG` line in `dmesg`. The module has stopped touching this card, and the framebuffer may still be held out of service, which is a card nobody can use. Save `dmesg` first — it is the evidence — then reset the GPU or reload the module. Nothing this module can do is going to unstick it, and trying again every 20 ms is what turned the first occurrence into five minutes of a dead card. |
+| `HBM FB resume request still held`, `HBM FB resume ACK timeout`, `HBM FB resume request unreadable` | The way back failed: the memory is still stopped and this module cannot start it. The card line reads `halted release owed n/6`; `dmesg` has one `KERN_EMERG` line for the halt and one `KERN_WARNING` per attempt, 1 s, 2 s, 5 s, 10 s, 30 s and 30 s apart. The governor is off this card while that ladder runs, and the card's own firmware normally reports it inside the window with `Xid 119`, a timeout waiting for an RPC response. Save `dmesg` first — it is the evidence. A card still halted once the ladder is spent needs a GPU reset (`nvidia-smi -i <index> -r`): reloading the module finds the same stop request held, so a reload is not the remedy, and the reset returns the card to the driver while leaving the halt in place. Retrying every 20 ms rather than on a ladder is what turned one failed release into five minutes of a dead card. |
 
 Any line whose last field is not `ok` came with a register and a value in `dmesg`, and the
 rest of the list (`invalid refresh`, `HBM PLL not ready`, `refresh readback mismatch`) is
@@ -709,8 +730,9 @@ being usable until somebody intervenes.
   either card. That asymmetry is the argument for a veto rather than a vote: the counters answer at
   the moments where answering wrong would cost the most, and nowhere else.
 - **A failed transition backs off.** Waits double up to 5 s and reset as soon as the card is seen
-  working; the handshake registers are printed with the reason. A card is never polled by a timer
-  that is retrying something it cannot do.
+  working; the handshake registers are printed with the reason. A card is not polled by a timer
+  that is retrying something the hardware refused: the one loop that does retry, the release
+  below, asks six times and then stops.
 - **A card that will not stay down stops being asked.** Being woken by the counters is the correct
   answer; being woken before the card has stayed down as long as the quiet period that put it there
   means the card was never idle, and asking it again a second later buys the register sequence and
@@ -719,12 +741,23 @@ being usable until somebody intervenes.
   each consecutive short stay, capped at 30 s, and the count prints on the card line as
   `flaps N`. Nothing about a real request is delayed by this: the counters still veto the moment
   they cross `wake_events`, and the pause stands only between two attempts to *lower* the clock.
-- **A framebuffer that cannot be resumed halts the card.** The first failed release latches the
-  card off: one `KERN_EMERG` line with the two handshake registers, no further MMIO to it, and the
-  poll stops rescheduling. Retrying the release every `poll_ms` instead is what took a card from
-  first failure to unrecoverable in five minutes and produced 24814 error counts on the way; the
-  state is reported as `halted` on the card line, and it needs a GPU reset or a module reload, not
-  patience.
+- **A framebuffer that cannot be resumed takes the card out of the governor and leaves the
+  release owed.** The first failed release latches the halt: one `KERN_EMERG` line with the two
+  handshake registers, no more samples, no more clock moves. It is not the end of the transition,
+  because a halt that keeps the stop asserted leaves GSP-RM without a route to its own memory, and
+  a card in that state is a card nobody can use. So the halted card is still visited, by a loop
+  that does one thing: `fb_start()` again at 1 s, 2 s, 5 s, 10 s, 30 s and 30 s, each attempt
+  re-asserting the clear and each one counted in `errors`. Either the card gives its framebuffer
+  back and returns to governance with its profile re-read, or the module gives up in a
+  `KERN_EMERG` line that names a GPU reset. Each of those attempts waits with the same graded
+  patience the stop does — a millisecond of spinning, then about two hundred milliseconds of
+  sleeping — because the request word is shared with firmware and says only that the stop has not
+  dropped yet. What patience cannot remove is the ambiguity: a request word still set reads the
+  same whether firmware holds its own stop and will drop it or the card's firmware is wedged and
+  never will, and only the first of those is recoverable from the host. A reset performed after the
+  give-up returns the card to the driver and leaves the halt in place, so it costs the saving and
+  not the GPU. Retrying every `poll_ms` rather than on this ladder is what produced `errors 24814`
+  in five minutes; the latch is what bounds it now, at six attempts and then a finished loop.
 - **The interface never hangs a reader.** `status` and `perf_table` print `status unavailable` /
   `perf table unavailable` rather than blocking, and the lease writer takes `-EBUSY` and retries.
   An unreadable status line means the worker list is held, which is a thing to know rather than a
@@ -819,11 +852,12 @@ service for five minutes; it is replaced by the halt described above. Everything
 register sequence is byte for byte what upstream does. What this repository has checked without a
 card is the shape of the safety: that no path reaches the stop request without a lease, that every
 way the lease can fail lands on `busy`, that the veto is absolute and has no subset to configure,
-that a halted card is never read again and its poll stops rescheduling, that failures back off,
-that the keeper's own unknowns are refusals, that the module builds against the kernels CI has
-headers for and the kernel the cards run, that every symbol it asks for exists there, that the two
-masks it writes through are the two the patch opens, and that the installer and uninstaller agree
-about its name.
+that a halted card is never governed again and that its poll stops rescheduling once the release
+it owes is spent, that the release itself is bounded by an attempt count and a wall-clock deadline
+rather than by a rate limiter, that failures back off, that the keeper's own unknowns are refusals,
+that the module builds against the kernels CI has headers for and the kernel the cards run, that
+every symbol it asks for exists there, that the two masks it writes through are the two the patch
+opens, and that the installer and uninstaller agree about its name.
 
 On a bench with two CMP 170HX in it, against hardware:
 
@@ -868,6 +902,11 @@ On a bench with two CMP 170HX in it, against hardware:
 - The installer, the unit and `verify.sh` were run against the failure they exist for: a keeper
   that cannot read its thresholds, and a keeper that is installed but not answering, are both
   reported as errors rather than as a machine with nothing idle on it.
+- The halt path has been seen on hardware rather than only reasoned about: a release that does not
+  take reads `0x3ffffc04/0x50140c`, the card's own firmware stops answering its RPCs within about a
+  minute of it, and the card comes back for a GPU reset. That is what the release timeout, the
+  ladder and the two kinds of `halted` are sized against. What has not been seen is a release that
+  fails once and then succeeds, which is the open question below.
 
 The counters are in this module as a veto and not as a vote, which is the only claim about them the
 recordings support. They see a saturated request stream; they have been recorded reporting nothing
@@ -885,8 +924,10 @@ measured out of it.
 it was framed wrongly here as "is the framebuffer handshake itself the idle test". The stop is asserted
 and released inside one transition, so there is no state of a card being served while its framebuffer is
 held out of service: the window being asked about is the transition itself, about 1.7 ms of register
-sequence, bounded at roughly 201 ms when the release is not acknowledged -- after which the module
-releases the stop and the card serves at whatever clock it has. The two things that could be reached by
+sequence, bounded at roughly 400 ms when the release is not acknowledged -- a millisecond of
+spinning and two hundred milliseconds of sleeping at the request word, then the same again for the
+acknowledgement -- after which the card is out of the governor's hands and serves at whatever clock
+it has while the release is asked for again on its ladder. The two things that could be reached by
 hand have been: serving a whole request from the idle clock costs 1.95 times the time and returns HTTP
 200 with `errors 0` and ECC unmoved (above), and a card whose counters are held up by `force` while a
 request is in flight completes the request in 3.62 s and never leaves the journal a line. The stage that
@@ -898,8 +939,16 @@ ceiling the module allows, on a container that can be restarted and with a reque
 lose. That is the honest state of it, and the 1.95-times figure above is what bounds the cost if the
 answer turns out to be that the card can be lowered while busy.
 
-The second is the halt latch, by holding a stop that cannot be released on purpose on a spare card
-and checking that exactly one `KERN_EMERG` line appears and the retry counter does not run away.
+The second is the halt latch and the ladder behind it: hold a stop that cannot be released on
+purpose on a spare card and check that exactly one `KERN_EMERG` line appears, that the six attempts
+land on their ladder and no sooner, that `errors` grows by six rather than by the poll count, that
+the give-up line names a GPU reset rather than a module reload, and that a card which does give its
+framebuffer back mid-ladder returns to governance by itself with its profile re-read. The same
+experiment from the working side is the measurement the ladder's shape is waiting for: how long a
+release that is going to succeed takes, once it has failed once. No release has been seen to recover
+on this hardware, so the rungs are sized by what a wedged card costs rather than by what a
+recovering one needs, and the cost of sizing them wrong is bounded -- a card left on its busy clock
+if a reset is done first, one minute of halted card if the release comes back.
 
 Third, and specific to the guard rather than to the hardware: of the two questions the flap guard asks,
 only the older one has been seen to fire. The duty-cycle half -- a stay shorter than the interval the

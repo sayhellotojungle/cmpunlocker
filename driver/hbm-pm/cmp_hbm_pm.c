@@ -33,12 +33,18 @@
  *   once a second.  An absent, stale, malformed or first-time answer all mean the
  *   card is working.
  *
- * And if the framebuffer cannot be handed back, this module stops touching that
- * card entirely -- one emergency line in the log with the handshake registers in
- * it, and nothing further -- rather than retry a card that has stopped answering.
- * A failed release is not a state the driver can be argued out of, and a card
- * held out of service costs a reboot: it is the reason to be certain before
- * asking, and the reason never to be certain on the counters alone.
+ * And if the framebuffer cannot be handed back, this module takes the card out of
+ * the governor's hands -- one emergency line in the log with the handshake
+ * registers in it -- rather than keep governing a card it can no longer trust.  It
+ * does not stop asking for the release: the halted card is asked again at 1 s, 2 s,
+ * 5 s, 10 s, 30 s and 30 s, each of those attempts waiting the way the stop's own
+ * handshake waits, because the request register is a level shared with firmware and
+ * a bit that has not dropped yet is not a bit that never will.  A failed release is
+ * not a state the driver can be argued out of, and a card held out of service is a
+ * card whose GSP stops answering its RPCs within about a minute and which needs a
+ * GPU reset; the asking is therefore bounded at six attempts, after which the log
+ * says what the operator has to do.  That is the reason to be certain before asking,
+ * and the reason never to be certain on the counters alone.
  *
  * Two privilege masks make this possible, and the patched driver opens them
  * during the SEC2 post-BL replay it already runs for the unlock: FBPA_CFG for
@@ -178,6 +184,23 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
  * the hardware is not answering at all, which is the only thing worth discovering
  * here, and short enough to hold inside the device lock while saying so. */
 #define CMP_FB_WAIT_SLEEP_ROUNDS	40
+/* How long a release that a halt has latched behind it waits before it is
+ * attempted again, and how many times this module asks before it calls the card
+ * dead.  The first rung is a second rather than a poll interval because what is
+ * being waited for is firmware coming back to a card that has just stopped
+ * answering, and the last is 30 s because a card that has not answered by then is
+ * not going to.  Six attempts in seventy-eight seconds is the same information the
+ * build that retried every poll_ms eventually gathered -- 24814 attempts, one
+ * rate-limited line per 30 s -- without the rate limiter in front of it. */
+static const unsigned int cmp_release_pause_ms[] = {
+	1000, 2000, 5000, 10000, 30000, 30000,
+};
+#define CMP_HBM_RELEASE_ATTEMPTS	((unsigned int)ARRAY_SIZE(cmp_release_pause_ms))
+/* And the wall-clock budget for those attempts, because a card that is runtime
+ * suspended or in the middle of a reset can be asked on no rung at all, which
+ * neither advances the ladder nor gives up.  Five minutes is longer than any
+ * recoverable hold of the handshake and shorter than an operator's patience. */
+#define CMP_HBM_RELEASE_BUDGET_MS	300000
 /* Longest the governor stands aside from a card that goes down and comes straight
  * back up.  The number is not theoretical: with a serving framework resident on it,
  * one card was put down and pulled back up again every second -- 660 idle/busy pairs
@@ -248,6 +271,13 @@ struct cmp_hbm {
 	bool halted;
 	const char *halt_reason;
 	int halt_error;
+	/* A halt that left the stop asserted owes this card one thing, and the halt
+	 * does not discharge the debt: see retry_release().  `release_deadline` is why
+	 * the ladder is not the whole bound -- a card that is asleep or being reset
+	 * cannot be asked, and that is not a rung going by. */
+	bool owes_release;
+	unsigned int release_attempts;
+	u64 release_deadline;
 	/* The framebuffer handshake as it looked the last time this module had it
 	 * in its hands.  Kept because the first time this went wrong, the one
 	 * number that explained it -- the request register still showing the stop
@@ -276,6 +306,11 @@ struct cmp_hbm_stats {
 	const char *reason;
 	bool pinned, idle, profile, baseline, fb_stopped, halted;
 	const char *halt_reason;
+	/* Whether the halt still owes the card its framebuffer, and how many times
+	 * it has been asked for: `halted` alone cannot tell an operator whether to
+	 * wait for the ladder or to reach for `nvidia-smi -r`. */
+	bool owes_release;
+	unsigned int release_attempts;
 	u32 delta[CMP_HBM_COUNTERS];
 	u32 fb_req, fb_ack;
 };
@@ -471,12 +506,17 @@ MODULE_PARM_DESC(enable, "Govern the cards at all (default: on; off leaves every
 module_param(log_transitions, bool, 0644);
 MODULE_PARM_DESC(log_transitions, "Log every idle/busy switch with the register values around it (default: on)");
 
-/* The card is off limits: this module will not touch it again until it is
- * reloaded.  Called when the framebuffer has been asked to stop and this module
- * cannot prove it asked them to start again -- which is the state that cost a
- * reboot, because the retries of that release ran every poll_ms for five minutes
- * against a card that could no longer answer, and the rate limiter turned
- * 24814 attempts into one log line per 30 s.
+/* The card is off limits to the governor.  Called when the framebuffer has been
+ * asked to stop and this module cannot prove it asked them to start again.
+ *
+ * It is not the end of that card's story, because a held stop is GSP-RM cut off from
+ * its own memory: a card left in that state reports `Xid 119, Timeout ... waiting for
+ * RPC response from GPU GSP` within about a minute and comes back for nothing short of
+ * a reset.  So a halt that also holds the stop leaves the release owed and leaves the
+ * poll alive for that one action: see retry_release(), which asks six times on a
+ * ladder and then says so.  What the halt must not become is a retry every poll_ms,
+ * which is the shape that ran for five minutes against a card that could no longer
+ * answer while the rate limiter turned 24814 attempts into one log line per 30 s.
  *
  * It only records.  The line that explains it is printed by the caller that owns
  * the struct pci_dev, and it is never rate limited. */
@@ -487,6 +527,19 @@ static void cmp_hbm_halt(struct cmp_hbm *hbm, int error, const char *what)
 	hbm->halted = true;
 	hbm->halt_reason = what;
 	hbm->halt_error = error;
+	/* Only a card this module still holds the stop of owes a release.  A halt
+	 * that left the framebuffer running has been given back everything that was
+	 * taken from it, and the release of a card that is not answering is not the
+	 * kind of thing that gets better by being done twice. */
+	hbm->owes_release = hbm->fb_stopped;
+	if (hbm->owes_release) {
+		/* The first rung of the ladder, and the deadline that bounds the whole
+		 * of it: see retry_release(). */
+		hbm->backoff_ms = cmp_release_pause_ms[0];
+		hbm->retry_at = ktime_get_ns() + (u64)hbm->backoff_ms * 1000000;
+		hbm->release_deadline = hbm->retry_at +
+			(u64)CMP_HBM_RELEASE_BUDGET_MS * 1000000;
+	}
 }
 
 /* PLL coefficient to MHz: 27 MHz reference, times N over M, over the post
@@ -548,6 +601,8 @@ static void snapshot_stats(struct cmp_hbm_worker *worker)
 	WRITE_ONCE(worker->stats.fb_stopped, hbm->fb_stopped);
 	WRITE_ONCE(worker->stats.halted, hbm->halted);
 	WRITE_ONCE(worker->stats.halt_reason, hbm->halt_reason);
+	WRITE_ONCE(worker->stats.owes_release, hbm->owes_release);
+	WRITE_ONCE(worker->stats.release_attempts, hbm->release_attempts);
 	WRITE_ONCE(worker->stats.fb_req, hbm->fb_req);
 	WRITE_ONCE(worker->stats.fb_ack, hbm->fb_ack);
 	memcpy(worker->stats.delta, hbm->delta, sizeof(worker->stats.delta));
@@ -814,9 +869,22 @@ static int fb_stop(struct cmp_hbm *hbm, void __iomem *bar)
 	return fb_wait(hbm, bar, true);
 }
 
+/* Hand the framebuffer back.
+ *
+ * This is the direction that costs a card when it goes wrong, so it is the direction
+ * with patience: the request word is the merge of every holder of the stop -- the
+ * handshake is shared with firmware, which is why fb_stop() refuses to clear a stop it
+ * did not take -- and a bit one write has not dropped proves only that it has not
+ * dropped yet.  Reading that word once, immediately after the write that was supposed
+ * to clear it, cannot tell "not yet" from "never", and deciding "never" halts a card
+ * that had run the same release thousands of times.  A held stop reads `0x3ffffc04 /
+ * 0x50140c`, one bit away from the running pair on both words.  So ask with the same
+ * graded patience fb_wait() uses for the ACK, re-asserting the CLEAR on every sleep
+ * round rather than assuming the first write was the one that went missing, and report
+ * which of the two words stopped moving. */
 static int fb_start(struct cmp_hbm *hbm, void __iomem *bar)
 {
-	u32 request;
+	u32 request = 0;
 	unsigned int i;
 	int ret;
 
@@ -828,13 +896,48 @@ static int fb_start(struct cmp_hbm *hbm, void __iomem *bar)
 	writel(0, bar + CMP_PRI_FENCE);
 	ndelay(20);
 	writel(CMP_FB_STOP, bar + CMP_FB_STOP_CLEAR);
-	request = fb_peek(hbm, bar, CMP_FB_STOP_OUTPUT);
-	if (!readable(request) || (request & CMP_FB_STOP))
-		return problem(hbm, -EIO, "HBM FB resume request did not clear",
-			       CMP_FB_STOP_OUTPUT, request);
+	for (i = 0; i < 1000; i++) {
+		request = fb_peek(hbm, bar, CMP_FB_STOP_OUTPUT);
+		if (!readable(request))
+			return problem(hbm, -EIO, "HBM FB resume request unreadable",
+				       CMP_FB_STOP_OUTPUT, request);
+		if (!(request & CMP_FB_STOP))
+			break;
+		udelay(1);
+	}
+	/* fb_wait()'s shape, for the same reason: past the first millisecond the word
+	 * is not going to change because the CPU asked harder, so ask more slowly and
+	 * for longer, and only where sleeping is legal. */
+	if ((request & CMP_FB_STOP) && !in_atomic() && !irqs_disabled()) {
+		for (i = 0; i < CMP_FB_WAIT_SLEEP_ROUNDS; i++) {
+			usleep_range(4000, 6000);
+			writel(CMP_FB_STOP, bar + CMP_FB_STOP_CLEAR);
+			request = fb_peek(hbm, bar, CMP_FB_STOP_OUTPUT);
+			if (!readable(request))
+				return problem(hbm, -EIO,
+					       "HBM FB resume request unreadable",
+					       CMP_FB_STOP_OUTPUT, request);
+			if (!(request & CMP_FB_STOP))
+				break;
+		}
+	}
+	/* The ACK is the word that says whether the memory is reachable again; the
+	 * request word says only who still holds it.  Wait for the first even when the
+	 * second never came down, because a request held by somebody else over a
+	 * framebuffer that is running again is a card that is fine, and this module is
+	 * the thing that was about to break it. */
 	ret = fb_wait(hbm, bar, false);
-	if (!ret)
+	if (ret) {
+		/* Name which of the two words stopped moving, because the halt line
+		 * repeats this one and a reader has to be able to tell a handshake that
+		 * firmware still owns from a framebuffer that is not coming back up. */
+		request = fb_peek(hbm, bar, CMP_FB_STOP_OUTPUT);
+		if (request & CMP_FB_STOP)
+			ret = problem(hbm, ret, "HBM FB resume request still held",
+				      CMP_FB_STOP_OUTPUT, request);
+	} else {
 		hbm->fb_stopped = false;
+	}
 	return ret;
 }
 
@@ -913,9 +1016,17 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 					"HBM not locked after rollback, FB released anyway");
 	}
 	resumed = fb_start(hbm, bar);
-	if (resumed)
-		cmp_hbm_halt(hbm, resumed, resumed == -ETIMEDOUT ?
-			     "fb resume ACK timeout" : "fb resume request stuck");
+	if (resumed) {
+		/* The clock is the busy one whatever the framebuffer does from here: the
+		 * rollback above put it back, or this transition was the wake that asked
+		 * for the busy coefficient in the first place.  `idle` means being on the
+		 * idle clock, so a card whose release failed has to be reported as not
+		 * idle; a halt line reading `idle=1 fb_stopped=1` describes a card on a
+		 * clock it is no longer on. */
+		hbm->idle = false;
+		cmp_hbm_halt(hbm, resumed,
+			     hbm->reason ? hbm->reason : "fb resume failed");
+	}
 	return resumed ? resumed : ret;
 }
 
@@ -1539,16 +1650,21 @@ static void govern(struct cmp_hbm_worker *worker)
 	if (!worker->halt_logged && hbm->halted) {
 		/* One line, never rate limited, at the priority that survives a ring
 		 * buffer full of driver assertions.  This is the state in which the
-		 * module has stopped touching the card, and the two registers that
+		 * module has stopped governing the card, and the two registers that
 		 * say whether the framebuffer is still this module's to give back
 		 * have to be readable in the log rather than reconstructed from a
-		 * second boot. */
+		 * second boot.  What the card is owed next is on the line too: a card
+		 * left holding a stop stops answering its firmware's RPCs within about a
+		 * minute, so this line says what the operator has to do rather than
+		 * blaming the module. */
 		worker->halt_logged = true;
 		pci_emerg(worker->pdev,
-			  "cmp_hbm_pm: HALTED after %s (%d): the framebuffer was not given back, this card will not be touched again until the module is reloaded. fb_req=%#x fb_ack=%#x idle=%u fb_stopped=%u\n",
+			  "cmp_hbm_pm: HALTED after %s (%d): the framebuffer was not given back, this card is out of the governor's hands. fb_req=%#x fb_ack=%#x idle=%u fb_stopped=%u%s\n",
 			  hbm->halt_reason ? hbm->halt_reason : "failed release",
 			  hbm->halt_error, hbm->fb_req, hbm->fb_ack, hbm->idle,
-			  hbm->fb_stopped);
+			  hbm->fb_stopped,
+			  hbm->owes_release ? ", release owed: asking again on a ladder, and a GPU reset will be needed if it is not given back" :
+				", nothing further is owed");
 	}
 	if (!profile && hbm->profile)
 		pci_info(worker->pdev,
@@ -1614,20 +1730,102 @@ static void govern(struct cmp_hbm_worker *worker)
 	report_result(worker, ret, start);
 }
 
+/* The one thing a halted card is still asked for: giving the framebuffer back.
+ *
+ * This runs from the poll work rather than from a work item of its own, because that
+ * work already knows how to take the device lock without blocking an unbind and how
+ * to tell whether the card has an active PCI state, and because two loops allowed to
+ * write these registers is one more than the halt policy can explain.  Nothing else
+ * about the card is sampled, read or moved while the release is owed.
+ *
+ * Returns how long to wait before looking at this card again, or 0 to stop the loop.
+ * There are two endings: the card was given back, in which case it goes back under
+ * governance, or this module is done asking, in which case the card stays halted and
+ * says so once more, with what the operator has to do about it.  A halt that kept the
+ * stop asserted cannot simply end the loop, because a card left holding that stop is a
+ * card nobody can use.
+ *
+ * Called with the device lock held and an access reference on the card.  `force` is
+ * for a caller whose next chance may be its last: it skips the wait for the next rung
+ * and asks now. */
+static unsigned int retry_release(struct cmp_hbm_worker *worker, u64 now, bool force)
+{
+	struct cmp_hbm *hbm = &worker->hbm;
+	unsigned int pause;
+	int ret;
+
+	if (hbm->release_attempts >= CMP_HBM_RELEASE_ATTEMPTS ||
+	    now >= hbm->release_deadline) {
+		hbm->owes_release = false;
+		pci_emerg(worker->pdev,
+			  "cmp_hbm_pm: release given up on after %u attempts: the framebuffer is still stopped and this module cannot start it, which is a card nobody can use. This one needs a GPU reset (`nvidia-smi -i <index> -r`), not a module reload: a reloaded module would find the same stop request held. fb_req=%#x fb_ack=%#x\n",
+			  hbm->release_attempts, hbm->fb_req, hbm->fb_ack);
+		return 0;
+	}
+	if (!force && now < hbm->retry_at)
+		return hbm->backoff_ms;
+	ret = fb_start(hbm, worker->bar);
+	hbm->release_attempts++;
+	pause = cmp_release_pause_ms[min_t(unsigned int, hbm->release_attempts,
+					  CMP_HBM_RELEASE_ATTEMPTS - 1)];
+	hbm->backoff_ms = pause;
+	hbm->retry_at = now + (u64)pause * 1000000;
+	if (!ret) {
+		/* Whether the hold was this module's, given up on the last attempt, or
+		 * firmware's own and now gone, the governor going back to work on a card
+		 * that just lost its framebuffer path is the optimistic reading of it.
+		 * So the saved profile is dropped and the card is read again from its own
+		 * registers, and the pause just taken has to expire before the clock can
+		 * be lowered again -- the one thing a card that just wedged should not be
+		 * asked to do is exactly what wedged it, a minute later. */
+		pci_warn(worker->pdev,
+			 "cmp_hbm_pm: framebuffer given back on release attempt %u after %s (%d), card back under governance. fb_req=%#x fb_ack=%#x\n",
+			 hbm->release_attempts,
+			 hbm->halt_reason ? hbm->halt_reason : "failed release",
+			 hbm->halt_error, hbm->fb_req, hbm->fb_ack);
+		hbm->halted = false;
+		hbm->halt_reason = NULL;
+		hbm->halt_error = 0;
+		hbm->owes_release = false;
+		hbm->idle = false;
+		hbm->fb_stopped = false;
+		hbm->reason = NULL;
+		worker->halt_logged = false;
+		reset_state(hbm);
+		snapshot_stats(worker);
+		return poll_ms ?: CMP_HBM_DEFAULT_POLL_MS;
+	}
+	/* `errors` per attempt, as everywhere else in this module: it is the field
+	 * that is supposed to sit at zero, and six of them in eighty seconds is the
+	 * alarm the old build rang fifty times a second and buried under a rate
+	 * limiter at the same time. */
+	WRITE_ONCE(worker->stats.errors, worker->stats.errors + 1);
+	pci_warn(worker->pdev,
+		 "cmp_hbm_pm: release attempt %u of %u failed: %s (%d) reg=%#x value=%#x fb=%#x/%#x, asking again in %u ms\n",
+		 hbm->release_attempts, CMP_HBM_RELEASE_ATTEMPTS,
+		 hbm->reason ? hbm->reason : "fb resume failed", ret, hbm->reg,
+		 hbm->value, hbm->fb_req, hbm->fb_ack, pause);
+	snapshot_stats(worker);
+	return pause;
+}
+
 static void sample_work(struct work_struct *work)
 {
 	struct cmp_hbm_worker *worker = container_of(work, struct cmp_hbm_worker, work.work);
+	unsigned int delay = poll_ms ?: CMP_HBM_DEFAULT_POLL_MS;
 	int pm;
 
 	if (READ_ONCE(worker->paused) || READ_ONCE(worker->stopping) ||
 	    !READ_ONCE(worker->bound) || !READ_ONCE(enable))
 		return;
-	/* The card is off limits, so the loop ends here instead of rescheduling
-	 * itself around it.  This is the difference between giving up on a card and
-	 * retrying a release of a dead card every 20 ms for five minutes, which is
-	 * what `errors 24814` was: the rate limiter was limiting the printing, not
-	 * the attempting. */
-	if (READ_ONCE(worker->hbm.halted))
+	/* The card is off limits, so the governor stands aside instead of rescheduling
+	 * itself around it -- unless the halt still owes this card its framebuffer,
+	 * which is the one thing a halted card is asked for, on a ladder rather than
+	 * every 20 ms.  That is the difference between giving up on a card and retrying
+	 * a release of a dead card every poll_ms for five minutes, which is what
+	 * `errors 24814` was: the rate limiter was limiting the printing, not the
+	 * attempting. */
+	if (READ_ONCE(worker->hbm.halted) && !READ_ONCE(worker->hbm.owes_release))
 		return;
 	/* Only ever trylock: the bus notifier runs with this lock held and
 	 * cancels this work, so a blocking lock here would deadlock unbind. */
@@ -1636,18 +1834,33 @@ static void sample_work(struct work_struct *work)
 		if (pm >= 0) {
 			if (worker->last_access)
 				pci_dbg(worker->pdev, "cmp_hbm_pm: PCI access resumed\n");
-			govern(worker);
+			if (READ_ONCE(worker->hbm.halted))
+				delay = retry_release(worker, ktime_get_ns(), false);
+			else
+				govern(worker);
 			access_put(worker, pm);
 		} else {
 			if (pm != worker->last_access)
 				pci_dbg(worker->pdev, "cmp_hbm_pm: waiting for an active PCI device (%d) state=%d\n",
 					pm, worker->pdev->current_state);
 			reset_state(&worker->hbm);
+			/* A card that cannot be reached cannot be handed back either, so
+			 * it keeps the release's own pace rather than the poll's while it
+			 * is asleep.  This is the case the ladder's deadline exists for:
+			 * without it a suspended card holds the loop open forever without
+			 * ever advancing a rung. */
+			if (READ_ONCE(worker->hbm.halted))
+				delay = worker->hbm.backoff_ms ?: cmp_release_pause_ms[0];
 		}
 		worker->last_access = pm < 0 ? pm : 0;
 		device_unlock(&worker->pdev->dev);
 	}
-	reschedule(worker, msecs_to_jiffies(poll_ms ?: CMP_HBM_DEFAULT_POLL_MS));
+	/* Zero is an ending rather than a short delay: it says this module has stopped
+	 * asking a halted card for its framebuffer back, and the loop that was asking
+	 * it is finished.  The governor restarting that card is a policy write's or a
+	 * resume's to do, and both reschedule this work themselves. */
+	if (delay)
+		reschedule(worker, msecs_to_jiffies(delay));
 }
 
 /* Back to the busy clock and forget what we knew, so the next sample starts from
@@ -1658,12 +1871,32 @@ static void sample_work(struct work_struct *work)
  * reader can see drawing full power never left the profile the governor chose. */
 static void restore_locked(struct cmp_hbm_worker *worker, const char *why)
 {
+	int pm;
+
+	/* The halt does not discharge the release, and past this point there may be no
+	 * work left to ask for it: a module that unloads while the stop is still
+	 * asserted leaves behind a card nothing can reach, and the next driver to own
+	 * it will find a framebuffer it did not stop.  So the ladder gets one more rung
+	 * here, through the same function and the same reason strings as every other
+	 * attempt, and without waiting for its rung to come due: this call is what
+	 * happens when the poll that was keeping the ladder may be gone, and the four
+	 * things that call it -- an unbind, a sleep, the governor being removed, and
+	 * somebody changing a knob -- are none of them a loop that could hammer a card. */
+	if (worker->hbm.owes_release) {
+		int ret = access_get(worker, true);
+
+		if (ret >= 0) {
+			(void) retry_release(worker, ktime_get_ns(), true);
+			access_put(worker, ret);
+		}
+	}
 	/* A card we left low-clock owes us the restore even once nvidia has let
 	 * go of it, so the unbind path is allowed past the driver check.  A card
-	 * that has been halted is not asked at all: the point of the halt is that
-	 * the next MMIO to it is not this module's to make, and the emergency line
-	 * in the log already says what the card is owed. */
-	int pm = worker->hbm.halted ? -EBUSY :
+	 * that has been halted is asked for nothing but the release above: the
+	 * point of the halt is that a clock move on a card whose framebuffer path
+	 * is in question is not this module's to make, and the emergency line in
+	 * the log already says what that card is owed. */
+	pm = worker->hbm.halted ? -EBUSY :
 		access_get(worker, worker->hbm.idle || worker->hbm.fb_stopped);
 
 	if (pm >= 0) {
@@ -2427,6 +2660,7 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr, ch
 	list_for_each_entry(worker, &workers, node) {
 		struct cmp_hbm *hbm = &worker->hbm;
 		char deltas[40] = "", lease[96] = "", note[50] = "", flaps[16] = "";
+		char halt[48] = "";
 		u64 written = READ_ONCE(worker->lease_written);
 		unsigned int i, n = 0;
 
@@ -2466,6 +2700,19 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr, ch
 		 * feature that saves nothing and a card that is not idle. */
 		if (READ_ONCE(s->flaps))
 			scnprintf(flaps, sizeof(flaps), " flaps %u", READ_ONCE(s->flaps));
+		/* Which kind of halt this is, because the two kinds want different things
+		 * of a reader: one is a card that may still hand its framebuffer back
+		 * within the next minute, and the other is a card that will not get
+		 * better until somebody resets it.  `halted` on its own cannot tell them
+		 * apart, and reading the second as the first costs a reboot. */
+		if (READ_ONCE(s->halted)) {
+			if (READ_ONCE(s->owes_release))
+				scnprintf(halt, sizeof(halt), " halted release owed %u/%u",
+					  READ_ONCE(s->release_attempts),
+					  CMP_HBM_RELEASE_ATTEMPTS);
+			else
+				scnprintf(halt, sizeof(halt), " halted");
+		}
 		len += scnprintf(buf + len, PAGE_SIZE - len,
 				 "%s %u MHz busy, %u MHz idle target, %s%s%s%s, quiet %llu ms, counters %#x active %#x deltas %s, switches %llu declines %llu errors %llu%s, lease %s, fb %#x/%#x, %s\n",
 				 pci_name(worker->pdev),
@@ -2473,7 +2720,7 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr, ch
 				 READ_ONCE(s->pinned) ? "pinned" :
 					READ_ONCE(s->idle) ? "idle" : "busy",
 				 READ_ONCE(s->fb_stopped) ? " fb-stopped" : "",
-				 READ_ONCE(s->halted) ? " halted" : "",
+				 halt,
 				 READ_ONCE(s->profile) && !READ_ONCE(s->baseline) ?
 						" resyncing" : "",
 				 READ_ONCE(s->quiet_ms), hbm->counters,

@@ -310,13 +310,21 @@ elif [[ -r /sys/kernel/cmp_hbm_pm/status ]]; then
             warn "reason means and which of them are a closed mask rather than the card."
         fi
         # The state that costs a card rather than watts.  `halted` means the module asked
-        # for the framebuffer and could not hand it back, so it has stopped touching the
+        # for the framebuffer and could not hand it back, so it has stopped governing the
         # card -- which is the right thing to have done, and is also a card nobody can
-        # use until it is reset.  Nothing else in this file is worth exiting for.
-        if hbm_says 'halted'; then
+        # use until it is reset.  `halted release owed N/6` is the same state while the
+        # module is still asking for the stop back on its ladder, which is worth reading
+        # again in a minute; the fix is the same either way if the card is still halted
+        # then.  Nothing else in this file is worth exiting for.
+        if hbm_says 'halted release owed'; then
+            err "cmp_hbm_pm halted a card and still owes it its framebuffer: it is asking"
+            err "again on a ladder, and a card that is still halted a minute from now needs"
+            err "a GPU reset. Save 'sudo journalctl -k -b | grep cmp_hbm_pm' first."
+        elif hbm_says 'halted'; then
             err "cmp_hbm_pm has halted a card: it stopped that card's framebuffer and could"
-            err "not start it again, and will not touch it until the module is reloaded. Save"
-            err "'sudo journalctl -k -b | grep cmp_hbm_pm' first, then reset the GPU."
+            err "not start it again, and has stopped asking. Save 'sudo journalctl -k -b |"
+            err "grep cmp_hbm_pm' first, then reset the GPU -- reloading the module would"
+            err "find the same stop request already held."
         fi
         # The failure mode the wattmeter cannot show: the governor loaded, and the half of
         # the feature that knows whether anything is using a card is not running, so every

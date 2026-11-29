@@ -1197,16 +1197,20 @@ def test_the_lease_survives_being_installed():
         "the escalation does not actually look for a dated lease before it shouts"
 
 
-def test_a_stop_the_module_cannot_give_back_ends_the_module_for_that_card():
+def test_a_stop_the_module_cannot_give_back_ends_the_governor_and_not_the_release():
     """The one unrecoverable thing available here is holding a card's framebuffer out of
-    service, so the module gives up on a card rather than retry it.
+    service, so the module stops governing a card rather than retrying everything it knows
+    about it.  It does not stop asking for the one thing it took.
 
     The first time this happened on the bench, the release was attempted every `poll_ms`
     for five minutes against a card that could no longer answer -- `errors 24814` -- while
     a 30 second rate limiter turned all of it into one log line, and the card came back
     only after a reboot.  Holding the stop was also the port's own policy, on the reasoning
     that an unknown PLL state is worse than no traffic; against the alternative that
-    reasoning is backwards, and the branch is gone with it.
+    reasoning is backwards, and the branch is gone with it.  The November run taught the
+    next half: a halt that keeps the stop asserted is a card whose GSP stops answering
+    forty-six seconds later and which needs a reset, so a halt now says the governor is
+    out, records the release as owed, and leaves the poll alive for that one action.
     """
     transition = between("static int hbm_transition", "static void reset_state")
     assert "resumed = fb_start(hbm, bar);" in transition
@@ -1217,25 +1221,76 @@ def test_a_stop_the_module_cannot_give_back_ends_the_module_for_that_card():
     assert "return resumed ? resumed : ret;" in transition
     assert "return ret;" not in transition.split("resumed = fb_start")[1], \
         "a failed transition can now return without having released the stop"
+    # The card that was lost printed `idle=1 fb_stopped=1` about a card that had just been
+    # woken for traffic and was left on the busy clock: the one field of the halt line that
+    # a reader acts on was the one field that was a lie.
+    assert "hbm->idle = false;" in transition and \
+        transition.index("hbm->idle = false;") < transition.index("cmp_hbm_halt"), \
+        "a card whose release failed is still reported as being on the idle clock"
     halt = between("static void cmp_hbm_halt", "static u32 coeff_mhz")
     assert "if (hbm->halted)" in halt and "hbm->halted = true;" in halt, \
         "the halt latch is not a latch"
+    assert "hbm->owes_release = hbm->fb_stopped;" in halt, \
+        "the halt no longer owes the release of the stop it took, and the card is left stopped"
     sampling = between("static int sample_state", "static bool held_by_nvidia")
     assert "if (hbm->halted)" in sampling and sampling.index("if (hbm->halted)") < \
         sampling.index("if (!firmware_booted(bar))"), \
         "a halted card is still being read"
     work = between("static void sample_work", "static void restore_locked")
-    assert "if (READ_ONCE(worker->hbm.halted))" in work and \
-        work.index("halted") < work.index("reschedule(worker"), \
-        "the poll still reschedules itself around a halted card: this is the 24814"
+    assert "if (READ_ONCE(worker->hbm.halted) && !READ_ONCE(worker->hbm.owes_release))" \
+        in work and work.index("halted") < work.index("reschedule(worker"), \
+        "the poll still reschedules itself around a halted card that owes nothing: this is " \
+        "the 24814, or it no longer visits a card that owes something"
     assert "halted" in between("static void restore_locked", "static int pci_notify"), \
         "the unbind path still does MMIO to a card the module has given up on"
-    govern = between("static void govern", "static void sample_work")
+    govern = between("static void govern", "static unsigned int retry_release")
     assert "pci_emerg" in govern and "fb_req=%#x fb_ack=%#x" in govern, \
         "the one line that has to survive a ring buffer full of assertions lost the registers"
     assert "halt_logged" in govern, "the emergency line is not latched to fire once"
     for phrase in ("24814", "halted"):
         assert phrase in DOC, "the doc no longer explains %s" % phrase
+
+
+def test_the_release_that_lost_a_card_is_asked_with_patience_and_with_a_deadline():
+    """The direction that cost the November card was the only direction in this module that
+    waited for nothing: the request word was read once, immediately after the write that was
+    supposed to clear it, and a bit still set there was an error and a halt -- on a handshake
+    the module's own comment says is shared with firmware, and on a card that had run the same
+    release thousands of times.
+
+    Executed shape rather than phrasing, because the whole fix is a loop that has to sit in one
+    particular place, and a wait that exists somewhere in the file is the same bug.
+    """
+    start = between("static int fb_start", "static int fb_proved_busy")
+    assert "did not clear" not in start, \
+        "the release is back to one read of the request word standing in for a verdict"
+    assert "CMP_FB_WAIT_SLEEP_ROUNDS" in start and "usleep_range(4000, 6000)" in start, \
+        "the release does not have the patience fb_wait() has always had"
+    assert "!in_atomic() && !irqs_disabled()" in start, \
+        "the long hunt sleeps, so it has to know when it may not"
+    assert start.count("writel(CMP_FB_STOP, bar + CMP_FB_STOP_CLEAR);") == 2, \
+        "the clear is written once, so a sleep round cannot re-assert it"
+    assert "fb_wait(hbm, bar, false)" in start, \
+        "the request word is being trusted again over the word that says whether the " \
+        "framebuffer came back"
+    assert "HBM FB resume request still held" in start, \
+        "the two ways a release fails are back to being reported as one"
+    ladder = between("static unsigned int retry_release", "static void sample_work")
+    rungs = re.search(r"cmp_release_pause_ms\[\] = \{([^}]*)\}", MODULE)
+    assert rungs and len([n for n in rungs.group(1).split(",") if n.strip()]) == 6, \
+        "the release ladder is not the six rungs and no more, whatever they are set to"
+    assert "release_attempts >= CMP_HBM_RELEASE_ATTEMPTS" in ladder, \
+        "the ladder has no top, which is the retrying loop the halt exists to stop"
+    assert "now >= hbm->release_deadline" in ladder, \
+        ("a card that is asleep or being reset advances no rung at all, so without a "
+         "deadline it holds the poll open forever")
+    assert "nvidia-smi -i <index> -r" in ladder, \
+        "the give-up line still blames the module for a card that needs a reset"
+    assert "hbm->halted = false;" in ladder, \
+        "a card that handed its framebuffer back on a retry stays out of the governor"
+    assert "retry_release(worker, ktime_get_ns(), true)" in \
+        between("static void restore_locked", "static int pci_notify"), \
+        "an unload no longer spends its last attempt on a release it still owes"
 
 
 def test_a_failing_transition_is_not_tried_again_on_the_next_tick():
