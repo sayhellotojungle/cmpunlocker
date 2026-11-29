@@ -97,7 +97,11 @@ preserved. Beyond the merge itself:
   the vGPU host release's `modprobe.d` file, which sorts after this one and would replace
   the whole `NVreg_RegistryDwords` string.
 - `verify.sh` reports the negotiated link per card from `LnkSta` and sysfs, and states the
-  per-card memory layout the driver decided on.
+  per-card memory layout the driver decided on. It also names anything else on the box that
+  is armed to write the link — a stale retrain unit or timer, an enabled unit that pokes the
+  link registers, a second `/etc/modprobe.d` file replacing the whole `RegistryDwords` string
+  — and decodes the driver's own `RMPcieLinkSpeed` field by field, because a field set to the
+  reserved value 3 closes that generation on the RM side without any log line saying so.
 
 Usage of the P2P option is in [Optional GPU-to-GPU P2P](#optional-gpu-to-gpu-p2p); merge
 details and verification records are in [docs/P2P.md](docs/P2P.md) and

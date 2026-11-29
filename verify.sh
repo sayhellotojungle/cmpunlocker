@@ -274,6 +274,93 @@ if (( link_misses > 0 )); then
     warn "whose BIOS pins its speed is not something a driver can argue with."
 fi
 
+# What else on this box is allowed to write the link, and what the driver was told it may
+# ask for.  A card that came up on Gen2 asks both questions, and neither has an answer in
+# the table above: that table is the link, this is the company around it.  A boot-time
+# retrain unit runs after the driver and so writes last; a second modprobe file replaces the
+# whole RegistryDwords string, so the key the driver reasons about is not the key the driver
+# was handed; and both link keys are read by GSP-RM rather than by us, so the driver's own
+# echo of them is the only way to see what GSP was given.
+echo ""
+step "Checking who else writes the link"
+for legacy_unit in gen2.service gen2-hammer.timer cmpretrain.service \
+                   cmp-gen2-retrain.service cmpunlocker.service; do
+    for unit_dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+        if [[ -e "${unit_dir}/${legacy_unit}" ]]; then
+            warn "${legacy_unit} is still installed under ${unit_dir}"
+            warn "  a boot-time retrain runs after the driver and can take the link back"
+            warn "  down; ./install.sh disarms and removes it, whatever armed it first"
+        fi
+    done
+done
+if command -v systemctl >/dev/null 2>&1; then
+    # Anything enabled that pokes the link by hand, not only the names above: a box can
+    # carry a retrain script that never came from this repo.  LnkCtl is CAP_EXP+10, LnkSta
+    # +12 and LnkCtl2 +30, and the sysfs file is the other way into the same register.
+    while read -r enabled_unit; do
+        [[ -n "${enabled_unit}" ]] || continue
+        if systemctl cat "${enabled_unit}" 2>/dev/null |
+               grep -qE 'setpci[^|;]*CAP_EXP\+(10|12|20|30)|current_link_speed'; then
+            warn "${enabled_unit} is enabled and writes PCIe link registers, so it can"
+            warn "retrain or pin the link after the driver has already trained it"
+        fi
+    done < <(systemctl list-unit-files --state=enabled --no-legend 2>/dev/null |
+             awk '{print $1}')
+fi
+if [[ -r /proc/driver/nvidia/params ]]; then
+    # The key is echoed here under its bare name, without the NVreg_ prefix.  Reading the
+    # installer's file instead answers a different question: what modprobe applied after
+    # every file in /etc/modprobe.d had its turn is only visible here.
+    registry="$(awk -F'"' '/^RegistryDwords:/{print $2; exit}' /proc/driver/nvidia/params)"
+    written_speed="$(printf '%s' "${registry}" |
+                     sed -n 's/.*RMPcieLinkSpeed=0x\([0-9a-fA-F]\{1,\}\).*/\1/p')"
+    if [[ -z "${written_speed}" ]]; then
+        warn "no RMPcieLinkSpeed reached the driver: RM then fails SET_PCIE_SPEED with"
+        warn "NV_ERR_NOT_SUPPORTED, so no card can be asked for anything above Gen2"
+    else
+        speed_value=$((0x${written_speed}))
+        # One two-bit field per generation (nvrm_registry.h): 0 = left to RM, 1 = ENABLE,
+        # 2 = DISABLE, and 3 is not a value at all, which is what a value read as a
+        # max-speed mask writes into the two lowest fields.
+        decoded="RMPcieLinkSpeed=0x${written_speed}:"
+        reserved=0
+        for gen in 2 3 4 5 6; do
+            case $(( (speed_value >> (2 * (gen - 2))) & 3 )) in
+                0) meaning="default" ;;
+                1) meaning="ENABLE" ;;
+                2) meaning="DISABLE" ;;
+                *) meaning="reserved"; reserved=1 ;;
+            esac
+            decoded+=" Gen${gen}=${meaning}"
+        done
+        if (( (speed_value & 0x80000000) != 0 )); then
+            # Bit 31 asks RM to leave the link as it was trained when the driver loaded,
+            # which on this card is the Gen2 the recipe trains before the ladder runs.
+            decoded+=" LOCK_AT_LOAD"
+        fi
+        if (( reserved == 1 )); then
+            warn "${decoded}"
+            warn "A reserved field is neither a request nor a default: that generation is"
+            warn "closed on the RM side, and dmesg says nothing about it, because the"
+            warn "driver's own bring-up does not go through this allow list."
+        else
+            info "${decoded}"
+        fi
+    fi
+    if grep -q '^EnablePCIeGen3:[[:space:]]*1' /proc/driver/nvidia/params; then
+        warn "NVreg_EnablePCIeGen3=1 rewrites RMPcieLinkSpeed to 0x4, Gen3 only, at init"
+    fi
+fi
+for modprobe_conf in /etc/modprobe.d/*.conf; do
+    if [[ -f "${modprobe_conf}" ]] && [[ "${modprobe_conf}" != */cmp-pcie-gen2.conf ]] &&
+       grep -q 'NVreg_RegistryDwords' "${modprobe_conf}"; then
+        warn "${modprobe_conf} also sets NVreg_RegistryDwords"
+        warn "  modprobe reads this directory in lexical order and the last file replaces"
+        warn "  the whole string, the link speed key with it (./install.sh removes the one"
+        warn "  the vGPU host release left behind)"
+    fi
+done
+
 # Idle power, per card.  Informational, and it stays that way: a card the governor has not
 # retimed is a card drawing exactly what it drew before this feature existed, while a card
 # the memory unlock lost is a failed install, and the two do not belong in one exit code.

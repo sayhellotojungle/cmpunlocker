@@ -259,7 +259,10 @@ Training` 已清除；事件位按 bit14/bit15 清除。目标是下限而非上
 `/etc/modprobe.d/cmpunlocker-vgpu.conf` 一并删除，因为 modprobe 按字典序读取，排在本包文件
 之后的那一份会整串顶掉链路速率键。`/usr/local/sbin/gen2-hammer` 保留为手动恢复命令（例如
 `sudo CMP170HX_GEN2_TARGET=3 gen2-hammer`）；链路健康检查在 `verify.sh`，判据是 Gen2 下限，
-高于下限的代际按实测报告。`remove.sh` 用同一份清单，卸载不会留下排程中的重训。
+高于下限的代际按实测报告。`verify.sh` 同时报告这台机器上还有谁被允许写链路——残留的重训
+unit 或 timer、任何 enabled 且写链路寄存器的单元、第二个写 `NVreg_RegistryDwords` 的
+modprobe 文件——并把驱动收到的 `RMPcieLinkSpeed` 逐字段解出来：某一代的字段是保留值 3 就
+等于在 RM 侧关掉那一代，而 `dmesg` 不会为这件事出一行。`remove.sh` 用同一份清单，卸载不会留下排程中的重训。
 
 `nvidia-smi` 在该状态下仍报告 Gen2。`pcie.link.gen.current` 与 `pcie.link.gen.max` 是
 GSP 对 CMP SKU 的身份标识，不是链路读数。链路状态以 `LnkSta` 与 sysfs 的

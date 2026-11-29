@@ -143,3 +143,25 @@ def test_verify_owns_the_link_floor():
                                       "not from a remembered offset")
     code = "\n".join(line.split("#")[0] for line in verify.splitlines())
     assert "service.sh" not in code, "the link check cannot be delegated to a deleted file"
+
+
+def test_verify_names_the_other_writers_of_the_link():
+    """LnkSta says what the link is, not who made it that way, and the two ways a card ends
+    up back on Gen2 from outside the driver are invisible to that register.
+
+    A retrain unit that survived an upgrade runs after the driver and therefore writes last;
+    and a second /etc/modprobe.d file replaces the whole NVreg_RegistryDwords string, so the
+    speed key the driver reasons about is not the key the driver was handed. The second of
+    those is only answerable by decoding what the driver echoes, because RMPcieLinkSpeed is
+    one two-bit field per generation: a value written as though the key were a mask closes a
+    generation, and nothing in the driver notices.
+    """
+    verify = (repo.ROOT / "verify.sh").read_text()
+    assert "Checking who else writes the link" in verify
+    assert "gen2-hammer.timer" in verify, "the armed hammer is one of the stale units"
+    assert "/usr/lib/systemd/system" in verify, "a unit file can live in any of three places"
+    assert "setpci" in verify and "current_link_speed" in verify, \
+        "something else's ExecStart is found by what it writes, not by its name"
+    assert "RegistryDwords" in verify, "the driver's echo of the key, not the installer's file"
+    assert "reserved" in verify, "a field value of 3 is named, not decoded away"
+    assert "EnablePCIeGen3" in verify, "that key rewrites the speed key to Gen3 alone"
