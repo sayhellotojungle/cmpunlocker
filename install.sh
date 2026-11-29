@@ -417,13 +417,39 @@ info "Disarming boot-time PCIe retrain, and installing the manual helper"
 #   sudo CMP170HX_GEN2_TARGET=3 /usr/local/sbin/gen2-hammer
 #                                                     pin a card that dropped below Gen3
 #
-for legacy_unit in gen2.service cmpretrain.service cmp-gen2-retrain.service; do
+# The list is every boot-time artefact any release of this repo ever armed that touches
+# the link, not just the ones the current installer knows about, because this runs on
+# upgraded boxes: gen2.service and gen2-hammer.timer are the two that retrain a trained
+# link back to Gen2 after the driver is up (the timer from the release that armed it, and
+# a box that upgraded across that release has no unit file left to disable by hand);
+# cmpretrain.service and cmp-gen2-retrain.service are its predecessors; and
+# cmpunlocker.service predates the installer altogether, running daemon/watchdog.py out of
+# the /opt/cmpunlocker tree that has been gone for many releases, so on such a box it is a
+# failed unit forever and one of the paths that used to put the link back to Gen2.
+for legacy_unit in gen2.service gen2-hammer.timer cmpretrain.service \
+                   cmp-gen2-retrain.service cmpunlocker.service; do
     systemctl disable --now "${legacy_unit}" 2>/dev/null || true
     systemctl reset-failed "${legacy_unit}" 2>/dev/null || true
+    # Every search path, not only the one this installer writes to.  A packaged or
+    # out-of-tree install put the same unit under the distribution's directory, and
+    # `disable` only removes the .wants symlink: leave the unit file behind and an alias,
+    # a drop-in directory or another unit's Wants= can bring the retrain back.
+    for unit_dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+        rm -rf "${unit_dir:?}/${legacy_unit}" "${unit_dir:?}/${legacy_unit}.d" \
+               "${unit_dir:?}/${legacy_unit}.wants"
+    done
+    # And the enablement symlinks themselves, in both targets older versions of this
+    # package were installed under.  Deleting a mask at /etc can reveal a packaged copy,
+    # and a .wants link that survived a failed `disable` is then enough to arm it again.
+    for wants in sysinit.target.wants multi-user.target.wants; do
+        rm -f "/etc/systemd/system/${wants}/${legacy_unit}"
+    done
 done
-rm -f /etc/systemd/system/gen2.service \
-      /etc/systemd/system/cmpretrain.service \
-      /etc/systemd/system/cmp-gen2-retrain.service \
+# The vGPU host experiment is a boot-time Gen2 killer of a different shape: modprobe
+# reads /etc/modprobe.d lexically, and cmpunlocker-vgpu.conf sorts after the file this
+# install writes, so a remnant of it replaces the whole NVreg_RegistryDwords string - the
+# link speed key included - with its own, silently, on every boot.
+rm -f /etc/modprobe.d/cmpunlocker-vgpu.conf \
       /etc/cmpunlocker/gen2.env \
       /usr/local/sbin/retrain.sh \
       /usr/local/sbin/cmp-gen2-retrain.sh

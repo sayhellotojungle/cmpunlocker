@@ -101,6 +101,24 @@ def test_the_helper_is_a_tool_and_not_a_boot_step():
     disarm = re.search(r"for legacy_unit in ([^;]+);", install)
     assert disarm and "gen2.service" in disarm.group(1), \
         "install.sh must disarm the unit older installs left enabled"
+    # Two more names, both of which a box that upgraded rather than reinstalled can still
+    # be running: the timer that armed the hammer on a schedule, and the watchdog unit
+    # that predates this installer.  Either one retrains a link the driver has already
+    # trained, which is the condition this feature cannot survive.
+    assert "gen2-hammer.timer" in disarm.group(1), \
+        "install.sh must disarm the hammer timer older installs armed"
+    assert "cmpunlocker.service" in disarm.group(1), \
+        "install.sh must disarm the watchdog unit that predates it"
+    # `disable` alone only drops the .wants symlink, and this installer writes to one of
+    # three search paths; a packaged install used another one.
+    assert "/usr/lib/systemd/system" in install, \
+        "install.sh must remove the unit wherever systemd searches for it"
+    # The same list on the way out, parsed the same way: an uninstall that leaves a timer
+    # behind leaves something that writes the link.
+    remove = (repo.ROOT / "remove.sh").read_text()
+    removed = re.search(r"for legacy_unit in ([^;]+);", remove)
+    assert removed and removed.group(1).split() == disarm.group(1).split(), \
+        "install.sh and remove.sh must disarm the same legacy units"
     assert "systemctl enable" not in install, "install.sh must not arm anything at boot"
     assert "/usr/local/sbin/gen2-hammer" in install, "the manual tool is still installed"
 

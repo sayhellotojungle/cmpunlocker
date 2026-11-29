@@ -17,7 +17,8 @@ if [[ "${1:-}" != "--yes" && "${1:-}" != "-y" ]]; then
     echo "  - Stops cmpunlocker systemd service"
     echo "  - Removes /lib/modules/*/updates/cmpunlocker/"
     echo "  - Removes ${INSTALL_DIR} (legacy install dir, if present)"
-    echo "  - Removes cmpretrain service / modprobe Gen2 and P2P settings"
+    echo "  - Disarms every boot-time retrain unit any version of this repo armed (gen2
+    and its timer, both retrain units, the old watchdog) / modprobe Gen2 and P2P settings"
     echo "  - Removes the idle HBM governor (cmp_hbm_pm, its modules-load.d entry) and the
     lease keeper that tells it which cards nobody is using"
     echo "  - Removes VM passthrough helpers (service, udev rule, vfio modprobe conf)"
@@ -62,20 +63,40 @@ fi
 pkill -f "${INSTALL_DIR}/daemon/watchdog.py" 2>/dev/null || true
 
 info "Removing PCIe Gen2 helpers"
-for legacy_unit in cmpretrain.service cmp-gen2-retrain.service; do
+# The same list install.sh disarms, and for the same reason: an uninstall run on an
+# upgraded box has to leave nothing that retrains the link, and gen2-hammer.timer was
+# armed by the release that installed it and is not in any later package, so a box that
+# upgraded past that release has no unit file left to remove by hand.
+for legacy_unit in gen2.service gen2-hammer.timer cmpretrain.service \
+                   cmp-gen2-retrain.service cmpunlocker.service; do
     systemctl disable --now "${legacy_unit}" 2>/dev/null || true
     systemctl reset-failed "${legacy_unit}" 2>/dev/null || true
+    # Every search path, not just the one this installer wrote to: a packaged or
+    # out-of-tree install put the unit under the distribution's directory, where a
+    # leftover alias or Wants= would still start it.
+    for unit_dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+        rm -rf "${unit_dir:?}/${legacy_unit}" "${unit_dir:?}/${legacy_unit}.d" \
+               "${unit_dir:?}/${legacy_unit}.wants"
+    done
+    # The enablement symlinks too, under both targets older versions enabled into.
+    for wants in sysinit.target.wants multi-user.target.wants; do
+        rm -f "/etc/systemd/system/${wants}/${legacy_unit}"
+    done
 done
-rm -f /etc/systemd/system/cmpretrain.service /usr/local/sbin/retrain.sh
-rm -f /etc/systemd/system/cmp-gen2-retrain.service /usr/local/sbin/cmp-gen2-retrain.sh
-rm -f /etc/modprobe.d/cmp-pcie-gen2.conf
-systemctl disable --now gen2.service 2>/dev/null || true
-systemctl reset-failed gen2.service 2>/dev/null || true
+rm -f /usr/local/sbin/retrain.sh /usr/local/sbin/cmp-gen2-retrain.sh
+# The vGPU host experiment's modprobe file, if that release ever touched this box: it
+# sorts after cmp-pcie-gen2.conf and replaces the whole NVreg_RegistryDwords string, so a
+# remnant of it takes the link speed key down with it.
+rm -f /etc/modprobe.d/cmpunlocker-vgpu.conf /etc/modprobe.d/cmp-pcie-gen2.conf
 # This package no longer installs that unit: the driver retrains the link at init and
 # the helper is manual. These lines are for a box that installed it from an older
 # version and is uninstalling the newer one.
-rm -f /etc/systemd/system/gen2.service /usr/local/sbin/gen2-hammer
+rm -f /usr/local/sbin/gen2-hammer
+# Everything install.sh writes under /etc/cmpunlocker, so the directory really is ours
+# to remove: the P2P build records the route it chose in two of these files, and leaving
+# them behind made the next install see a mode nobody had asked for.
 rm -f /etc/cmpunlocker/gen2.env /etc/cmpunlocker/gen-policy
+rm -f /etc/cmpunlocker/p2p.env /etc/cmpunlocker/p2p-mode
 rmdir /etc/cmpunlocker 2>/dev/null || true
 ok "Removed PCIe Gen2 helpers"
 
