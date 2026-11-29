@@ -22,10 +22,10 @@ GPU2此前还报Falcon超时0x65和Xid140；WPR日志已显示80GiB。
 
 - 首版 PCIe 门控在三卡上均跳过 Gen2 强制；05/06 实际 Gen1，09 实际 Gen2且 GSP 初始化失败。
 - 修订版恢复强制后，用户在交换机看到三卡 Gen2，但主机无法进入系统。没有本次串口/控制台日志，不能断言是内核挂死、GPU 初始化阻塞或用户态服务失败。
-- 之前运行时 `/proc/driver/nvidia/params` 已确认 `RMPcieLinkSpeed=0xF` 确实被读到——但
-  这个值本身是错的：该键按代际各占 2 bit（`ALLOW_GEN2` [1:0]、`ALLOW_GEN3` [3:2]、
-  `ALLOW_GEN4` [5:4]，0=默认 1=ENABLE 2=DISABLE），`0xF` 是往 Gen2/Gen3 两个字段写未定义
-  值 3。默认安装现在写 `0x15`（Gen2/Gen3/Gen4 全 ENABLE）。
+- `RMPcieLinkSpeed` 的取值按代际各占 2 bit（`ALLOW_GEN2` [1:0]、`ALLOW_GEN3` [3:2]、
+  `ALLOW_GEN4` [5:4]，0=默认 1=ENABLE 2=DISABLE）：没有「全开」这种取值，3 不是合法值，
+  所以 `0xF` 是在 Gen2/Gen3 两个字段写保留值。默认安装写 `0x15`（Gen2/Gen3/Gen4 各 ENABLE）。
+  键是否真的到达驱动，看 `/proc/driver/nvidia/params` 的回显。
 - Booter 的错误码不能直接当作 RM SET_PCIE_SPEED 的返回码解释。
 - `0x280000000` = 10GiB；`0x1400000000` = 80GiB。此前交接中的容量换算错误已撤回。
 
@@ -127,6 +127,10 @@ CMP SKU 的身份认知，驱动改 `LnkCap` 无效。ECC 计数被补丁清零�
 不一致，分层回退即针对该情况。达到 Gen4 时收口在 Gen4，链路只支持到 Gen3 时收口在 Gen3，
 不将已稳定训练的 8 GT/s 降回 5 GT/s。台架 2026-11-18 两次冷启动均达到最高档
 （`link trained (LnkSta=0x1104)`，上游桥 `0x2104`），Gen3 一档为回退路径，本机未触发。
+Phase A 在向两端索取 Gen3 之前先清掉 booter 写的 Gen2 速率覆盖（`XVE_OVR`，BAR0
+`0x8872c`），且不论 LTSSM 是否被捕捉到 idle 都清：该寄存器为 `0x6` 时 PHY 被钉在 5 GT/s，
+两端 `LNKCTL2` 怎么写都会被拒，重走阶梯也不改变结果。`start` 与 `Gen3 rung not held` 两行
+都带它的值，用来把「PHY 仍被覆盖」与「板子带不动 8 GT/s」分开。
 `verify.sh` 的判据为 Gen2 下限、高于下限的代际按实测报告，因此 Gen3 与 Gen4 均判为通过；
 熔丝允许 Gen4 而链路低于 Gen4 的卡会额外标 `Gen4 missed`，这是提示不是失败，`dmesg`
 里的 `CMP Gen` 行会说明是没被索取过还是索取被拒。
@@ -160,19 +164,48 @@ Gen3 的 600ms：这 600ms 买回来的是 Gen3 链路，而不是把卡丢回 G
 unit 不再必需（留着也无害：卡已在 Gen4 时它会直接退出）。台架侧的行为未变，EPYC 侧的
 效果需在真机以 `dmesg | grep 'CMP Gen'` 与双端 `LnkSta` 复核。
 
-总开关默认打开（写 `cmp_pcie_gen=0` 并把 `RMPcieLinkSpeed` 抬到 `0xF`），
+### 在只能到 Gen3 的主板上：这几个值分别是做什么的
+
+1. `cmp_pcie_gen`：`0` 让每张卡按自己的 `LNKCAP2` 速率向量索取上限（`LnkCap2=0x001e` 即允许
+   到 Gen4），最终由主板取交集；`3` 是硬顶，换到 Gen4 主板也仍是 Gen3；`2`（以及该参数缺省
+   时编译进去的默认值）让阶梯整个不启动——`target <= 2` 直接返回，日志只有
+   `CMP: staying on Gen2` 一行。一份写着 `cmp_pcie_gen=2` 的配置的状态是「没索取过」，不是
+   「索取被拒」。
+2. `RMPcieLinkSpeed`：默认安装写 `0x15`（Gen2/Gen3/Gen4 各字段 ENABLE）。整串删掉不等于
+   「不设限」，`SET_PCIE_SPEED` 会以 `NV_ERR_NOT_SUPPORTED` 失败。这个文件每次安装被
+   `install.sh` 重写为一行，要长期生效就放在安装器不写的文件里（例如新建
+   `/etc/modprobe.d/cmp-local.conf`），并确认它是该目录下最后一个写 `NVreg_RegistryDwords`
+   的文件：modprobe 按字典序读取，后一个整串顶掉前一个（vGPU 那一版留下的
+   `cmpunlocker-vgpu.conf` 也是这样顶掉的，安装时会删）。
+3. `RmForceEnableGen2=1`：下限不是上限（含义见 `docs/P2P.md`），它只让被平台规避措施关掉的
+   Gen2 重新可用；钉住这张卡 Gen2 的是 `pcie-gen2.patch` 与 `nv_cmp170hx_retrain_gen2()`
+   的寄存器写入（`LINK_CONFIG_0`、`PL_LINK_RATE`、`XVE_OVR`）。
+4. `NVreg_EnablePCIeGen3=1` 会让驱动把 `RMPcieLinkSpeed` 改写成 `0x4`（只开 Gen3）。它与
+   `RegistryDwords` 的回显都在 `/proc/driver/nvidia/params`，判「键到底生效没有」以那里为准。
+5. 改完必须冷启动（断电，不能只 reboot；P2P 构建的安装器跳过在线重载）：速率覆盖寄存器与
+   GSP 的 PCIe init 都在 booter 之后才定型。
+6. 结果看 `dmesg | grep 'CMP Gen'` 的 `start` 行与 `Gen3 rung not held` 行带的
+   `OVR=`/`XVE_OVR=`：`0x6` 是 Gen2 覆盖还在，此时 `0x15` 与 `cmp_pcie_gen=0` 都不会生效；
+   `0x8` 而链路仍回 `0x1102`，才是这块板子带不动 8 GT/s。
+
+总开关默认打开（写 `cmp_pcie_gen=0`，并把 `RMPcieLinkSpeed` 写成 `0x15`，即 Gen2/Gen3/Gen4
+各自字段 ENABLE），
 `--no-gen4`（等同 `CMPUNLOCKER_EXPERIMENTAL_GEN4=0`）才是把每张卡钉在 Gen2，与本特性
 加入前一致。上机要看的是 `dmesg` 里的 `CMP Gen4: link trained (LnkSta=0x1104)`、
 `CMP Gen3: settled (LnkSta=0x1103)` 与 `falling back to Gen2`，以及 `lspci -vv` 的
-`LnkSta`：`nvidia-smi` 的 `pcie.link.gen.max` 只是 GSP 的身份认知（抬到 `0xF` 后它
+`LnkSta`：`nvidia-smi` 的 `pcie.link.gen.max` 只是 GSP 的身份认知（放开这个键后它
 确实会随着变成 4，但判链路仍以 `LnkSta`/sysfs 为准）。
 
-现场报「主板是 Gen3、卡最后停在 Gen2」时，这几行就是分诊表：没有 `CMP Gen` 行而只有
-`CMP: staying on Gen2`，是卡自己的熔丝只到 Gen2（软解卡），板子给多高都无关；
-`Gen3 rung not held ... port fuses Gen2` 是紧邻上游口被 BIOS 钉在 Gen2；
-`Gen3 was held at both ends before Gen4 was refused; settling on Gen3` 后跟
-`settled`，是本轮修的那条路——Gen3 拿到并留在 Gen3；仍打印 `falling back to Gen2`，
-才说明这块板子连 8 GT/s 都没接住。收口这条分支台架未触发，需在那台 EPYC 上复核。
+`dmesg` 里 `CMP Gen` 各行的含义：
+
+| 日志 | 含义 | 下一步 |
+| --- | --- | --- |
+| `CMP: staying on Gen2` | 阶梯没启动：该卡速率向量只到 Gen2，或 `cmp_pcie_gen <= 2` | 与主板无关，见上节 `cmp_pcie_gen` |
+| `start ... OVR=0x6...` | Gen2 速率覆盖仍在 | 这条链路索取多高都会被拒，见上节 `XVE_OVR` |
+| `Gen3 rung not held ... port fuses Gen2` | 紧邻上游口只到 Gen2 | 主板/BIOS 的上限，不是驱动 |
+| `Gen3 rung not held ... XVE_OVR=0x8`，且 `port fuses Gen3` 以上 | 双端已按 Gen3 索取并被拒 | 该板不接 8 GT/s，Gen2 是正确结果 |
+| `Gen4 was refused; settling on Gen3` + `settled` | Gen3 拿到并留在 Gen3 | 正常收口，`LnkSta` 应为 `0x1103` |
+| `nothing above Gen2 held ... falling back to Gen2` | Gen3 被拒或被收口重训丢开 | 与上一行区分开看，这条才是回到 Gen2 |
 
 ## 开机链路重训服务的作用范围与移除依据
 
@@ -216,10 +249,17 @@ Training` 已清除；事件位按 bit14/bit15 清除。目标是下限而非上
 ```
 
 结论：驱动单独即可完成该工作。Gen1→Gen2 由驱动 init 阶段的重训完成；09 的 Gen4 在负载
-建立后（vLLM 两个 worker 各 62 GiB）复读仍为 `0x1104`。据此从包中删除 `gen2.service`，
-`install.sh` 只负责停用并删除旧安装遗留的 unit，`/usr/local/sbin/gen2-hammer` 保留为手动
-恢复命令（例如 `sudo CMP170HX_GEN2_TARGET=3 gen2-hammer`）。链路健康检查移入
-`verify.sh`，判据不变：Gen2 为下限，高于下限的代际按实测报告。
+建立后（vLLM 两个 worker 各 62 GiB）复读仍为 `0x1104`。据此从包中删除 `gen2.service`。
+驱动 init 之外不能再有第二方在启动阶段写链路，所以 `install.sh` 会停用并删除每一个会碰链路
+的旧版单元：`gen2.service`、给它排程的 `gen2-hammer.timer`、`cmpretrain.service`、
+`cmp-gen2-retrain.service`、以及最早的看门狗 `cmpunlocker.service`。清理范围是 systemd 的
+三个 unit 搜索路径（`/etc`、`/lib`、`/usr/lib`）与 `sysinit.target.wants`、
+`multi-user.target.wants` 里的启用符号链接——`systemctl disable` 只删符号链接，`/usr/lib`
+下的一旦被露出来还能被残留链接重新武装。同时装的是本包唯一的 `NVreg_RegistryDwords` 来源：
+`/etc/modprobe.d/cmpunlocker-vgpu.conf` 一并删除，因为 modprobe 按字典序读取，排在本包文件
+之后的那一份会整串顶掉链路速率键。`/usr/local/sbin/gen2-hammer` 保留为手动恢复命令（例如
+`sudo CMP170HX_GEN2_TARGET=3 gen2-hammer`）；链路健康检查在 `verify.sh`，判据是 Gen2 下限，
+高于下限的代际按实测报告。`remove.sh` 用同一份清单，卸载不会留下排程中的重训。
 
 `nvidia-smi` 在该状态下仍报告 Gen2。`pcie.link.gen.current` 与 `pcie.link.gen.max` 是
 GSP 对 CMP SKU 的身份标识，不是链路读数。链路状态以 `LnkSta` 与 sysfs 的

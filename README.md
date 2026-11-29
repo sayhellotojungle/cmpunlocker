@@ -90,7 +90,12 @@ preserved. Beyond the merge itself:
   payload it fills returns an initialisation error instead of writing past the buffer into
   host memory.
 - The boot-time PCIe retrain service is removed. The driver performs the retrain at init;
-  `/usr/local/sbin/gen2-hammer` remains available as a manual tool.
+  `/usr/local/sbin/gen2-hammer` remains available as a manual tool. An install over an
+  older release disarms every boot-time unit this repo has ever armed that touches the
+  link — `gen2.service`, its `gen2-hammer.timer`, both retrain units, and the watchdog
+  unit that predates the installer — in all three of systemd's search paths, and removes
+  the vGPU host release's `modprobe.d` file, which sorts after this one and would replace
+  the whole `NVreg_RegistryDwords` string.
 - `verify.sh` reports the negotiated link per card from `LnkSta` and sysfs, and states the
   per-card memory layout the driver decided on.
 
@@ -409,7 +414,13 @@ card itself, so any slot works and cards can be mixed freely.
   port honours the Gen2 target speed the Gen2 retrain leaves on it, so the E1 block was
   replayed onto a PHY still at 5 GT/s. What worked there was a companion unit reloading
   the driver, whose real contribution was a first pass that left the link settled at
-  8 GT/s — the property the both-ended rung now provides without the reload. A card
+  8 GT/s — the property the both-ended rung provides without the reload. Phase A clears the
+  booter's Gen2 rate override (`XVE_OVR`, BAR0 `0x8872c`) before it asks for a rung,
+  whatever the LTSSM is doing at the time: while that register reads `0x6` it pins the PHY
+  to 5 GT/s, so a walk that left it in place would refuse itself however `LNKCTL2` were set
+  at either end of the link. Its value is printed on the `start` line and on
+  `Gen3 rung not held`, which is what separates a pinned PHY from a board that cannot carry
+  8 GT/s. A card
   already at its target is left alone, which costs nothing; a card that has to walk
   the ladder costs about half a second of init when the walk works and up to about
   three seconds per walk when the link refuses, `cmp_pcie_retries` clamping the walk
@@ -429,14 +440,23 @@ that is also the cheaper first move when a card turns out not to boot wide.
 dumps. `--no-gen4`, or `CMPUNLOCKER_EXPERIMENTAL_GEN4=0`, leaves `cmp_pcie_gen` out of
 that same file, so the built-in `cmp_pcie_gen=2` pins every card at Gen2 as before, and
 writes `RMPcieLinkSpeed=0x1`; with the switch on, `cmp_pcie_gen=0` asks each card for the
-speed its own fuses allow and the key is `0x15`. That key is one two-bit field per
+speed its own fuses allow and the key is `0x15`. `RMPcieLinkSpeed` is one two-bit field per
 generation, not a max-speed mask — `nvrm_registry.h`: `ALLOW_GEN2` [1:0], `ALLOW_GEN3`
-[3:2], `ALLOW_GEN4` [5:4], each 0 = default, 1 = ENABLE, 2 = DISABLE — so `0x15` is
-"ENABLE up to Gen4" and `0x1` is "ENABLE Gen2, the rest is RM's". The `0xF` this repo used
-to write set the reserved value 3 in the Gen2 and Gen3 fields, which is why a card on a
-Gen3 board could sit at Gen2 with nothing wrong in the driver: RM had not been told Gen3
-was allowed. `verify.sh` decodes the live value and says so.
-`verify.sh` reports the layout each card ended up with, and
+[3:2], `ALLOW_GEN4` [5:4], `LOCK_AT_LOAD` [31], each field 0 = default, 1 = ENABLE,
+2 = DISABLE. There is no value that means "everything" and 3 is not a value, so `0x15` is
+"ENABLE up to Gen4", `0x1` is "ENABLE Gen2, the rest at RM's default", and `0xF` is a
+reserved value in the two lowest fields rather than a wide-open one. Neither key is read by
+the open kernel module: both travel to GSP-RM inside the packed registry table, which is the
+only thing that interprets them. `RmForceEnableGen2` is a floor rather than a ceiling — its
+own comment is that it force-enables Gen2 on platforms that had disabled Gen2 as a
+workaround, invalidating a chipset property the open tree sets only for VIA VX900 and
+X38/X48-class chipsets — so the Gen2 a card sits on comes from `pcie-gen2.patch` and the
+retrain's register writes, not from that key. RM's own request, when it issues one, takes
+its speed from the `NVreg_PcieLinkSpeed` module parameter (`0xa` = leave the link alone, the
+default); `NVreg_EnablePCIeGen3=1` overwrites `RMPcieLinkSpeed` with `0x4` through a legacy
+shim. The driver's own echo of these settings is `/proc/driver/nvidia/params`, which is what
+to read on a box whose link is not where it should be. `verify.sh`
+reports the layout each card ended up with, and
 [docs/BOOT-RECOVERY.zh-CN.md](docs/BOOT-RECOVERY.zh-CN.md) covers recovery.
 
 Before trusting a card with the wide layout, check `fbp_disable == 0x840` (ten

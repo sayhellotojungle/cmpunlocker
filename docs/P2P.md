@@ -57,17 +57,24 @@ RmForceEnableGen2=1;RMPcieLinkSpeed=0x15;RmForceDisableIomapWC=1;RMForceStaticBa
 `RMPcieLinkSpeed` is not a maximum-speed mask: `nvrm_registry.h` gives each generation
 its own two bits — `ALLOW_GEN2` [1:0], `ALLOW_GEN3` [3:2], `ALLOW_GEN4` [5:4], `ALLOW_GEN5`
 [7:6], `ALLOW_GEN6` [9:8], `LOCK_AT_LOAD` bit 31 — and every field takes 0 = default,
-1 = ENABLE, 2 = DISABLE. There is no value meaning "everything", and 3 is defined nowhere,
-so the `0xF` earlier builds wrote was a reserved value in the Gen2 and Gen3 fields with
-Gen4 left at the default, not the wide-open setting it looked like. What a default install
-writes now is `0x15`: ENABLE on Gen2, Gen3 and Gen4, default above. It says what RM may
-aim at; it does not say what the card can do — the card's own speed fuses and the slot
-above it still bound that, and the Gen3 -> E1 DevInit replay -> Gen4 sequence in
-`driver/dynfb/hooks/` is what actually initializes the PHY, per card, from that card's own
-PCIe speed fuses. Leaving the key unset is not equivalent —
-RM then fails `SET_PCIE_SPEED` with `NV_ERR_NOT_SUPPORTED`. `--no-gen4` writes `0x1`
-instead, the value the GDS/P2PDMA baseline was validated with: ENABLE on Gen2, the rest
-left to RM, so no card is aimed above the link the driver trains. The module
+1 = ENABLE, 2 = DISABLE. There is no value meaning "everything" and 3 is not a value, so a
+mask like `0xF` is a reserved value in the Gen2 and Gen3 fields rather than a wide-open one.
+A default install writes `0x15`: ENABLE on Gen2, Gen3 and Gen4, default above. `--no-gen4`
+writes `0x1`, the value the GDS/P2PDMA baseline was validated with: ENABLE on Gen2, the rest
+at RM's default. Leaving the key unset is not equivalent — RM then fails `SET_PCIE_SPEED`
+with `NV_ERR_NOT_SUPPORTED`. Neither key has a reader in the open kernel module: the
+registry table is packed and handed to the GSP binary, which is the only thing that
+interprets them. `RmForceEnableGen2` is a floor rather than a ceiling — it force-enables
+Gen2 on platforms that had disabled Gen2 as a workaround, invalidating a chipset property the
+open tree sets only for VIA VX900 and X38/X48-class chipsets — so the Gen2 a card sits on is
+the register programming in `pcie-gen2.patch`, not that key. RM's own speed request takes its
+number from the `NVreg_PcieLinkSpeed` module parameter (`0xa`, leave the link alone, by
+default); `NVreg_EnablePCIeGen3=1` overwrites `RMPcieLinkSpeed` with `0x4`, Gen3 alone,
+through a legacy shim. `LOCK_AT_LOAD` is left clear on purpose: it asks the firmware to keep
+the link as trained at load, which on this card is the Gen2 the recipe trains before the
+ladder runs. What a card can reach is bounded by its own speed fuses and the slot above it,
+and the Gen3 -> E1 DevInit replay -> Gen4 sequence in `driver/dynfb/hooks/` is what
+initializes the PHY, per card. The module
 also receives `NVreg_EnableResizableBar=1`, and `cmp_pcie_gen=0` unless `--no-gen4` left
 it out. Automatic fuse-based PCIe bypass was removed after a regression. The wide layout
 is on by default, so a card that takes the 80 GiB layout has `RMForceStaticBar1`

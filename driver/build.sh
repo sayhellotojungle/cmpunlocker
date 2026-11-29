@@ -419,6 +419,17 @@ done
 # and leaves the rest to RM, which is the value verified with the GDS/P2PDMA host path
 # on the reference rig.  Do not drop the key entirely: SET_PCIE_SPEED then fails with
 # NV_ERR_NOT_SUPPORTED.
+# RmForceEnableGen2=1 is not what keeps a card on Gen2, despite the name and the file it
+# is written into: the key's own comment in nvrm_registry.h is "On some platform, Gen2 is
+# disabled to work around system problems. This key is to force enabling Gen2 ... It is
+# ineffective on platforms not Gen2 capable", and the open tree does nothing but forward it
+# to GSP-RM as the bit that invalidates PDB_PROP_CL_PCIE_GEN1_GEN2_SWITCH_CHIPSET_DISABLED,
+# a property the open tree itself only sets for VIA VX900 and X38/X48-class chipsets. So it
+# is a floor, not a ceiling, and it does not argue with the ladder; the Gen2 a CMP card
+# sits on is the register programming in pcie-gen2.patch and nv_cmp170hx_retrain_gen2().
+# It stays because dropping it would be a behaviour change against a closed consumer with
+# nothing measured to show for it, and because a field box that drops it while retesting
+# the link has changed two things at once.
 # RmForceDisableIomapWC=1 and NVreg_EnableResizableBar=1 are required by the
 # GPUDirect-Storage / P2PDMA host path (verified on the reference rig).
 REGISTRY_SPEED="0x1"                    # Gen2 ENABLE, the rest left to RM
