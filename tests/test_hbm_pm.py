@@ -131,8 +131,13 @@ def test_the_counters_hold_a_veto_and_are_never_a_vote():
     a sample about once a second, the same counters reported 2395 to 170862 while that
     framework was writing weights, and millions across a served request.  Which is also
     why the floor defaults to zero -- one event refusing a card is the rule every watt
-    in this file was measured under -- and why a movement the floor refuses must not be
-    spent: ignoring a small reading cannot be allowed to also forget it.
+    in this file was measured under.  The floor then has to be a threshold on the sample
+    in front of it: compared against a baseline that only an accepted reading moves, it
+    is a delay instead, 517 events a second reach 8192 in sixteen samples, and a card
+    with a serving framework resident was being taken away from it every forty seconds
+    for a clock change nobody had asked for.  What a refused sample used to be allowed
+    to save up is decided by shape now, since that is what distinguishes the two cases:
+    a counter that moves in every one of four consecutive samples is work at any size.
     """
     assert "traffic_counters" not in MODULE, \
         "a wake subset is back, and it is the thing that wedged the card"
@@ -150,9 +155,23 @@ def test_the_counters_hold_a_veto_and_are_never_a_vote():
     assert "if (delta < wake_events)" in counters, \
         "the magnitude floor is gone, and without it a resident card is woken by its own "\
         "housekeeping once a second forever"
-    assert counters.index("if (delta < wake_events)") < counters.index("*previous = c;"), \
-        "a movement the floor refused also spent its events, so a workload whose first "\
-        "sample is small would have to produce the whole floor again to be noticed"
+    refused = counters[counters.index("if (delta < wake_events)"):].split("moved = true;")[0]
+    assert "*previous = c;" in refused, \
+        "a movement under the floor is still being saved up against a baseline that only an accepted "\
+        "reading ever moves, which is not a filter: the keeper's ~520 events a round reached 8192 in "\
+        "sixteen samples and woke a resident card every forty seconds"
+    assert "++hbm->streak[i] < CMP_HBM_SUSTAINED_SAMPLES" in counters, \
+        "the magnitude is the only rule left, and a card doing real work below the floor would then "\
+        "never be woken by the counters at all"
+    assert "hbm->streak[i] = 0;" in counters, \
+        "a streak is never reset, so four samples of movement in a month would add up to work"
+    rebase = between("static void rebase_counters", "static int counters_moved")
+    assert "hbm->streak[i] = 0;" in rebase, \
+        "a rebase leaves a streak from before it standing, so four samples continue a comparison "\
+        "whose history was just thrown away"
+    assert "#define CMP_HBM_SUSTAINED_SAMPLES" in MODULE, \
+        "the sustained rule has no bound written down, and the sample count is the whole difference "\
+        "between the keeper's three RPCs and a workload"
     assert "return -EAGAIN;" in counters
     assert "return moved;" in counters, "the veto now reports a judgement rather than a reading"
     # The floor is a knob and its shipped answer is the old rule: every event is work.
@@ -186,6 +205,16 @@ def test_the_counters_hold_a_veto_and_are_never_a_vote():
     assert "memcmp(c.mask" in proved and "HBM counter re-armed after FB stop" in proved
     assert "c.count" not in proved, \
         "the post-stop check reads a count that a stopped block cannot advance"
+    # And when one costs 35 ms instead of 1.8 ms, the log has to say which of the three
+    # parts of it did: the transition that preceded a client's MMU fault was recorded as
+    # one number, so whether the card was slow to stop, slow to lock, or slow to be given
+    # back again is still an argument rather than a reading.
+    assert "at = ktime_get_ns();" in transition and \
+        "hbm->stop_us" in transition and "hbm->clock_us" in transition and \
+        "hbm->release_us" in transition, \
+        "the three phases are being timed as one again"
+    assert "(stop %llu + clock %llu + release %llu)" in MODULE, \
+        "the phases are measured and not printed, which is the same as not measuring them"
     for phrase in ("The counters are the veto", "The lease is the permission"):
         assert phrase in DOC, "the doc no longer says which half decides what: %s" % phrase
 
@@ -1486,10 +1515,17 @@ def test_a_failed_wake_cannot_become_a_stop_release_storm():
         "a failed clock read after an idle attempt throws away the busy target"
 
     clock = between("static int cmp_hbm_clock_state", "static int cmp_hbm_refresh_ready")
-    assert "hbm->fbpas & (1u << i)" in clock and "CMP_HBM_FBPAS" in clock, \
-        "the preflight reads only one FBPA while pll_wait checks them all"
-    assert "state != this_idle" in clock, \
-        "a card whose FBPAs disagree is allowed past the preflight"
+    assert "hbm->first_fbpa + CMP_PLL_COEFF" in clock and "hbm->fbpas" not in clock, \
+        "the preflight has started refusing wakes over a controller-by-controller agreement that "\
+        "nothing has ever been measured to disagree: pll_wait() checks every FBPA after the write, "\
+        "which is where a card that moved only partway is caught, and a refusal here costs a turn "\
+        "on the low clock"
+    assert "1u << 10" not in clock, \
+        "the preflight is refusing on a bit cmp_hbm_transition_ready() already refuses on, one "\
+        "step earlier and with a worse error code"
+    wait = between("static int pll_wait", "static int set_clock")
+    assert "hbm->fbpas & (1u << i)" in wait, \
+        "the one place that checked every controller after the write has stopped checking them"
 
 
 def test_the_release_ladder_is_fresh_for_every_halt():

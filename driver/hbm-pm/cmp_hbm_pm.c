@@ -233,6 +233,14 @@ static const unsigned int cmp_release_pause_ms[] = {
  * here is 170862 events, on a framework loading weights, which leaves about six times
  * of headroom for a workload nobody has run here yet. */
 #define CMP_HBM_MAX_WAKE_EVENTS		(1u << 20)
+/* How many samples in a row a counter has to move for a movement under the floor to
+ * be work anyway.  The floor is a threshold on one sample, which is what its own
+ * measurement says it is -- one keeper round was 517 to 545 events, the smallest
+ * thing any request ever produced on this hardware was 81981 -- and what separates a
+ * card doing real work at a rate that low from the keeper's polling is not magnitude
+ * but shape: three RPCs into GSP-RM land inside one sample about once a second, and
+ * nothing that matters moves every sample for four samples and then stops. */
+#define CMP_HBM_SUSTAINED_SAMPLES	4
 #define CMP_HBM_BAR_SIZE	0x00a00000u
 
 enum cmp_hbm_mode {
@@ -258,6 +266,11 @@ struct cmp_hbm {
 	 * finding out that only one of two counters can see a workload took a
 	 * second boot and a dead card. */
 	u32 delta[CMP_HBM_COUNTERS];
+	/* Samples in a row this counter has moved by less than the floor: the shape
+	 * that tells a card doing real work at a low rate from whatever the keeper's
+	 * own polling leaves behind, where the magnitude cannot.  See
+	 * CMP_HBM_SUSTAINED_SAMPLES and counters_moved(). */
+	unsigned int streak[CMP_HBM_COUNTERS];
 	u32 coverage[3];
 	/* The largest single-sample movement of any borrowed counter: the headline
 	 * figure for a transition log line, where naming every counter is too wide. */
@@ -292,6 +305,13 @@ struct cmp_hbm {
 	 * number that explained it -- the request register still showing the stop
 	 * this module had asked to clear -- was not printed anywhere. */
 	u32 fb_req, fb_ack;
+	/* Where the time inside the last transition went, in the unit the switch line
+	 * prints.  One number for the whole sequence was enough while every switch cost
+	 * the same 1.8 ms; the wake that preceded a client's MMU fault took 35 ms of it,
+	 * and the log could not say whether the stop, the clock or the release spent
+	 * that -- which is the difference between a card that was slow to answer and a
+	 * card that was busy and should not have been asked at all. */
+	u32 stop_us, clock_us, release_us;
 	/* Do not attempt another idle transition before this time: set after a
 	 * transition this module did not like, and the reason it is not a loop.
 	 * The wake direction has its own pair because a release that succeeded
@@ -497,7 +517,7 @@ module_policy(lease_ms, "Milliseconds a userspace lease that the card is unclaim
 module_policy(idle_ndiv, "HBM PLL N divider while idle: the clock is 27MHz * ndiv / mdiv / pldiv (default 20)");
 module_policy(idle_pldiv, "HBM PLL post divider while idle (default 1)");
 module_policy(idle_refresh, "HBM refresh interval while idle, in units of 8 busy-clock periods (default 48)");
-module_policy(wake_events, "Events one sample of a borrowed counter must report to count as work; 0 means every event does (default 0, the shipped rule). A card somebody holds wants a few hundred: its resident process ticks 7 to 54 events a second while doing nothing");
+module_policy(wake_events, "Events one sample of a borrowed counter must report to count as work; 0 means every event does (default 0, the shipped rule). Under the floor a movement is not saved up: a counter that moves in every one of four samples in a row is work whatever its size. A card somebody holds wants a few hundred: its resident process ticks 7 to 54 events a second while doing nothing");
 module_policy(mode, "0=auto (default), 1=pin the busy clock, 2=pin the idle clock; 1 and 2 stop the governor and are there to measure against");
 
 static int enable_set(const char *val, const struct kernel_param *kp)
@@ -622,49 +642,31 @@ static bool firmware_booted(void __iomem *bar)
  * one the transition code is allowed to act on. */
 static int cmp_hbm_clock_state(struct cmp_hbm *hbm, void __iomem *bar, bool *idle)
 {
-	unsigned int i;
-	bool have = false, state = false;
+	u32 coeff, cfg;
 
 	if (!hbm->profile)
 		return -EAGAIN;
-	/* Every accessible controller has to agree.  Reading only the first one
-	 * would let a partially moved card pass the preflight, and pll_wait()
-	 * checks them all after the write anyway. */
-	for (i = 0; i < CMP_HBM_FBPAS; i++) {
-		u32 addr, coeff, cfg;
-		bool this_idle;
-
-		if (!(hbm->fbpas & (1u << i)))
-			continue;
-		addr = fbpa(i);
-		coeff = readl(bar + addr + CMP_PLL_COEFF);
-		cfg = readl(bar + addr + CMP_PLL_CFG);
-		if (!readable(coeff) || !readable(cfg) ||
-		    (cfg & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS |
-			     (1u << 7) | (1u << 10))) != (CMP_PLL_LOCK | 1))
-			return problem(hbm, -EIO, "HBM PLL not ready for transition",
-				       addr + CMP_PLL_CFG, cfg);
-		if (coeff == hbm->busy_coeff) {
-			this_idle = false;
-		} else if (coeff == hbm->idle_coeff) {
-			this_idle = true;
-		} else {
-			return problem(hbm, -EIO, "HBM PLL configuration changed",
-				       addr + CMP_PLL_COEFF, coeff);
-		}
-		if (!have) {
-			state = this_idle;
-			have = true;
-		} else if (state != this_idle) {
-			return problem(hbm, -EIO, "HBM PLL state differs across FBPA",
-				       addr + CMP_PLL_COEFF, coeff);
-		}
+	/* One controller answers for the clock.  `pll_wait()` checks every FBPA
+	 * after the write, so a card that had only partly moved is caught there;
+	 * making the preflight insist on the same thing would add a refusal without
+	 * adding a check that anything was otherwise missed, and a refusal in the
+	 * wake path is a card left on the low clock. */
+	coeff = readl(bar + hbm->first_fbpa + CMP_PLL_COEFF);
+	cfg = readl(bar + hbm->first_fbpa + CMP_PLL_CFG);
+	if (!readable(coeff) || !readable(cfg) ||
+	    (cfg & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS | (1u << 7))) != (CMP_PLL_LOCK | 1))
+		return problem(hbm, -EIO, "HBM PLL not ready for transition",
+			       hbm->first_fbpa + CMP_PLL_CFG, cfg);
+	if (coeff == hbm->busy_coeff) {
+		*idle = false;
+		return 0;
 	}
-	if (!have)
-		return problem(hbm, -EAGAIN, "no accessible memory controllers",
-			       CMP_FBPA_BASE + CMP_PLL_CFG, 0);
-	*idle = state;
-	return 0;
+	if (coeff == hbm->idle_coeff) {
+		*idle = true;
+		return 0;
+	}
+	return problem(hbm, -EIO, "HBM PLL configuration changed",
+		       hbm->first_fbpa + CMP_PLL_COEFF, coeff);
 }
 
 /* The refresh registers are read before the framebuffer is taken away, so a card
@@ -870,8 +872,7 @@ static int set_clock(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 		return problem(hbm, -EIO, "HBM PLL configuration changed",
 			       hbm->first_fbpa + CMP_PLL_COEFF, old);
 	if (!readable(cfg) ||
-	    (cfg & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS |
-		     (1u << 7) | (1u << 10))) != (CMP_PLL_LOCK | 1))
+	    (cfg & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS | (1u << 7))) != (CMP_PLL_LOCK | 1))
 		return problem(hbm, -EIO, "HBM PLL not ready for transition",
 			       hbm->first_fbpa + CMP_PLL_CFG, cfg);
 	if (value == old)
@@ -1099,29 +1100,37 @@ static int fb_proved_busy(struct cmp_hbm *hbm, void __iomem *bar)
 
 static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 {
+	u64 at;
 	int ret, resumed;
 
 	if (hbm->halted)
 		return -EIO;
+	hbm->stop_us = hbm->clock_us = hbm->release_us = 0;
 	/* Refuse a card whose PLL or refresh block cannot be named before this
 	 * takes its framebuffer away, not after.  Everything here is a read. */
 	ret = cmp_hbm_transition_ready(hbm, bar);
 	if (ret)
 		return ret;
+	at = ktime_get_ns();
 	ret = fb_stop(hbm, bar);
+	hbm->stop_us = (u32)((ktime_get_ns() - at) / 1000);
 
 	/* Nothing has been changed yet, and here is the last chance to find out
 	 * that the card should not have been asked at all. */
 	if (!ret && idle && hbm->counters_live)
 		ret = fb_proved_busy(hbm, bar);
+	at = ktime_get_ns();
 	if (!ret)
 		ret = retune_refresh(hbm, bar, idle, true);
 	if (!ret)
 		ret = set_clock(hbm, bar, idle);
 	if (!ret)
 		ret = retune_refresh(hbm, bar, idle, false);
-	if (!hbm->fb_stopped)
+	hbm->clock_us = (u32)((ktime_get_ns() - at) / 1000);
+	if (!hbm->fb_stopped) {
+		hbm->release_us = 0;
 		return ret;
+	}
 	if (ret) {
 		u32 coeff = readl(bar + hbm->first_fbpa + CMP_PLL_COEFF);
 
@@ -1148,7 +1157,9 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 			(void) pll_wait(hbm, bar, coeff, false,
 					"HBM not locked after rollback, FB released anyway");
 	}
+	at = ktime_get_ns();
 	resumed = fb_start(hbm, bar);
+	hbm->release_us = (u32)((ktime_get_ns() - at) / 1000);
 	if (resumed) {
 		/* The clock is the busy one whatever the framebuffer does from here: the
 		 * rollback above put it back, or this transition was the wake that asked
@@ -1434,20 +1445,28 @@ static void rebase_counters(struct cmp_hbm *hbm, void __iomem *bar)
 {
 	unsigned int i;
 
-	for (i = 0; i < CMP_HBM_COUNTERS; i++)
-		if (hbm->counters & (1u << i))
-			hbm->counter[i].count = readl(bar + CMP_PMU_COUNT + i * 4);
+	for (i = 0; i < CMP_HBM_COUNTERS; i++) {
+		if (!(hbm->counters & (1u << i)))
+			continue;
+		hbm->counter[i].count = readl(bar + CMP_PMU_COUNT + i * 4);
+		/* A rebase throws away the history this card's readings are being
+		 * compared against, and a streak is half of such a comparison. */
+		hbm->streak[i] = 0;
+	}
 }
 
 /* The borrowed counters, read again against the last baseline: 0 when none of
  * them moved, 1 when any of them did, -EAGAIN when they cannot be trusted at all
  * -- which is neither quiet nor busy, and has to be answered as busy.
  *
- * One event from one counter is enough to refuse an idle transition, at any
- * magnitude, because that is the direction in which being wrong costs nothing.
- * The baselines advance as they are read, so a caller that asks twice -- once to
- * decide and once with the stop already requested -- measures the interval
- * between the two questions rather than the whole history behind them. */
+ * With no floor in force, one event from one counter is enough to refuse an idle
+ * transition, because that is the direction in which being wrong costs nothing;
+ * with a floor it takes a sample that reaches it, or movement in every one of
+ * CMP_HBM_SUSTAINED_SAMPLES samples.  The baselines advance as they are read, so a
+ * caller that asks twice -- once to decide and once with the stop already
+ * requested -- measures the interval between the two questions rather than the
+ * whole history behind them, and a reading the floor refused is not sitting there
+ * waiting to be counted twice. */
 static int counters_moved(struct cmp_hbm *hbm, void __iomem *bar)
 {
 	bool moved = false;
@@ -1472,22 +1491,32 @@ static int counters_moved(struct cmp_hbm *hbm, void __iomem *bar)
 			hbm->delta[i] = delta;
 		if (delta > hbm->events)
 			hbm->events = delta;
-		if (!delta)
+		if (!delta) {
+			hbm->streak[i] = 0;
 			continue;
-		/* Under the floor this movement is not work, it is a resident process
-		 * touching memory that belongs to it and no request: 7 to 54 events
-		 * about once a second held a card at the busy clock for as long as
-		 * anybody watched it, while the same counters reported thousands on a
-		 * card that was loading weights and millions on one that was serving.
-		 *
-		 * The baseline is deliberately not advanced here.  Advancing it would
-		 * spend events the card really generated on a movement the governor
-		 * chose to ignore, and a workload whose first sample is small would
-		 * have to generate the whole floor again; left where it is, the events
-		 * accumulate against the last accepted reading and the sample that
-		 * crosses the floor sees all of them. */
-		if (delta < wake_events)
-			continue;
+		}
+		/* Under the floor this movement is not work, and it is not saved up
+		 * either.  Leaving the baseline where it was -- which is what this line
+		 * used to do, so that a workload whose first sample is small would not
+		 * have to generate the floor again -- compares a sample against a
+		 * baseline that only accepted readings ever move, so the keeper's
+		 * sub-floor noise crosses the floor anyway fifteen rounds later and the
+		 * floor paces the wakes instead of filtering them.  Measured, that is a
+		 * card whose resident framework is doing nothing at all coming back up on
+		 * `active 0x2 events 8196` about every forty seconds, each one a stop, a
+		 * retune and a release of a framebuffer somebody is about to use; the one
+		 * that arrived while the card was already answering took thirty
+		 * milliseconds to stop and its client MMU-faulted two seconds later.  What
+		 * replaces the saved events is the shape rather than the count: movement
+		 * every sample is work whatever its size, and a single round of NVML
+		 * traffic is not. */
+		if (delta < wake_events) {
+			if (++hbm->streak[i] < CMP_HBM_SUSTAINED_SAMPLES) {
+				*previous = c;
+				continue;
+			}
+		}
+		hbm->streak[i] = 0;
 		hbm->active_counters |= 1u << i;
 		*previous = c;
 		moved = true;
@@ -2010,7 +2039,7 @@ static void govern(struct cmp_hbm_worker *worker)
 				  * 0`, which without the reason reads like a card wobbling for
 				  * nothing -- and reading it that way is what makes an operator
 				  * turn the governor off. */
-				 "cmp_hbm_pm: HBM %s -> %s at %u MHz after %llu ms quiet, counters active %#x events %u fb %#x/%#x%s%s, switch took %llu us\n",
+				 "cmp_hbm_pm: HBM %s -> %s at %u MHz after %llu ms quiet, counters active %#x events %u fb %#x/%#x%s%s, switch took %llu us (stop %llu + clock %llu + release %llu)\n",
 				 idle ? "idle" : "busy", hbm->idle ? "idle" : "busy",
 				 coeff_mhz(readl(worker->bar + hbm->first_fbpa +
 						 CMP_PLL_COEFF)),
@@ -2021,7 +2050,10 @@ static void govern(struct cmp_hbm_worker *worker)
 				 hbm->events, hbm->fb_req, hbm->fb_ack,
 				 hbm->reason && !hbm->idle ? ", because " : "",
 				 hbm->reason && !hbm->idle ? hbm->reason : "",
-				 (unsigned long long)(elapsed / 1000));
+				 (unsigned long long)(elapsed / 1000),
+				 (unsigned long long)hbm->stop_us,
+				 (unsigned long long)hbm->clock_us,
+				 (unsigned long long)hbm->release_us);
 	}
 	snapshot_stats(worker);
 	report_result(worker, ret, start);

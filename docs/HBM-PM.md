@@ -173,7 +173,7 @@ eleventh decides which cards the module takes at all and is read at load.
 | `idle_ndiv` | `20` | PLL N divider while idle. The clock is `27 MHz * ndiv / mdiv / pldiv`, with `mdiv` the card's own. |
 | `idle_pldiv` | `1` | PLL post divider while idle. Changing it is the case that needs the bypass, and so the one that costs a few more microseconds. |
 | `idle_refresh` | `48` | Refresh interval while idle, in units of eight busy-clock periods. Too small and the memory draws refresh current for nothing; 0 is refused. |
-| `wake_events` | `0` | Events one sample of a borrowed counter has to report before the governor calls that movement work. `0` is what the module loads with and what the empty-card columns of this file were measured under: one event refuses the card, and on a card nobody holds that costs nothing. The keeper raises it to `resident_wake_events` when it arms the resident rule, and refuses to arm that rule if the governor will not take the floor -- see below, because the number is bounded at both ends by measurements rather than tuned. A movement under the floor is neither spent nor forgotten: the baseline is not advanced, so the events accumulate and the first sample that crosses the floor sees all of them. Above `1<<20` the write is refused: that ceiling is already twelve times the smallest movement any request has produced on this hardware (81981 events, from an eight-token completion), so a floor at the cap is a floor that could swallow a health check whole, and the largest sample a request has produced is 7580103. What the keeper arms, 8192, is fifteen times the noisiest keeper round ever read (545 events) and a tenth of the quietest request. |
+| `wake_events` | `0` | Events one sample of a borrowed counter has to report before the governor calls that movement work. `0` is what the module loads with and what the empty-card columns of this file were measured under: one event refuses the card, and on a card nobody holds that costs nothing. The keeper raises it to `resident_wake_events` when it arms the resident rule, and refuses to arm that rule if the governor will not take the floor -- see below, because the number is bounded at both ends by measurements rather than tuned. The floor is a threshold on one sample: a movement under it is spent, and the baseline advances past it. Comparing a sample against a baseline that only accepted readings move turns the floor into a delay, and the keeper's ~520 events a round reach 8192 in sixteen of them, which is how a card with a resident engine came to be woken every forty seconds. What still sees a real workload too small for the floor is shape rather than count: a counter that moves in every one of four consecutive samples is work at any size. Above `1<<20` the write is refused: that ceiling is already twelve times the smallest movement any request has produced on this hardware (81981 events, from an eight-token completion), so a floor at the cap is a floor that could swallow a health check whole, and the largest sample a request has produced is 7580103. What the keeper arms, 8192, is fifteen times the noisiest keeper round ever read (545 events) and a tenth of the quietest request. |
 | `log_transitions` | `Y` | Log each switch as it happens, with the clock it moved to, the two framebuffer handshake registers around it, why a wake happened when the counters did not explain it (`because idle lease stale`), and how long the register sequence took. On by default: an unlogged switch cannot be attributed to a wattmeter column afterwards, and this is the only record of the switch's own timing. |
 
 The keeper's own numbers are not knobs: `interval_s`, `window`, `util_floor_pct`, `power_floor_mw`,
@@ -687,14 +687,22 @@ Over 62 s with the container loaded and asking for nothing, both cards on their 
 | state changes | 6 down-and-ups in 62 s, both cards | |
 
 About 15 W a card off the mean, and the mean is the number that matters: it includes the samples where
-the card was climbing back up. Six down-and-ups in 62 s is the floor doing what a floor does rather
-than a bug in it: four of those wakes were the keeper's own polling, which ticks about 520 events on
-that counter a round and does not stop while the card is down, and the baseline is not advanced below
-the floor, so the accumulation that ends a stay is `floor / rate` = 8192 / 520 = 15.8 s -- against the
-observed 62 / 4 = 15.5 s. Two of the six were requests, at `events 972344` and `events 1471561`.
-Raising the floor would stretch that interval and buy the last few watts of dwell; the number shipped
-is the one that keeps the widest gap beneath the quietest real workload, which is the direction that
-could cost something other than watts.
+the card was climbing back up. Six down-and-ups in 62 s, and four of them were the keeper's own
+polling: about 520 events a round on that counter, measured against a baseline that only an accepted
+reading moves, so a stay ended on the accumulation -- `floor / rate` = 8192 / 520 = 15.8 s, against the
+observed 62 / 4 = 15.5 s. That was the floor pacing wakes rather than filtering them, and the reading
+that says so is on the transition lines of a card with a serving engine resident: `events 8196`,
+`events 8206`, `events 8233`, a hair over the floor, every forty seconds or so, beside the wakes a real
+request caused, which came in at millions. Two of the six here were such requests, at `events 972344`
+and `events 1471561`. The floor now judges one sample instead of a running total, so the keeper's
+hundred-odd events a round are neither work nor a wake deferred; a card doing real work at a rate below
+the floor is still seen, because it moves every sample and the keeper's three RPCs move one. Rerun on the
+same box, the same keeper and a resident engine: 26 of the 62 wakes before the change reported between
+`events 8192` and `events 8235`, the floor plus whatever one keeper round happened to leave, and none of
+the 25 after it do. Three minutes at rest left `switches` unmoved; the wakes the engine did cause read
+`events 9218` to `events 11062708` and, twice, `events 25` and `events 26` -- those two woken by four
+consecutive moving samples rather than by magnitude, which is the case the old rule reached only after its
+own accumulation had produced a wake.
 
 Then, on the same configuration and without touching anything: three 1500-token requests at 3.33, 3.37
 and 3.73 s (against 4.30 s on the same policy with the cards held up), three health-check-sized
@@ -716,11 +724,11 @@ times in one run.
 
 What remains genuinely unproven about it, and what the shipped configuration therefore assumes: every
 number above is one container, one serving engine, one request shape, in 40-second windows. A box whose
-cards serve unrelated work loses the idle card's watts to the peer veto. A workload whose entire
-footprint is smaller than 81981 events in a sample would be invisible to the counter veto and would be
-left at the idle clock until utilisation or the power floor noticed it, which is the 1.95-times case
-rather than a failure, and no such workload has been measured on this hardware -- the smallest thing
-tried against it was an eight-token completion, and it moved 81981.
+cards serve unrelated work loses the idle card's watts to the peer veto. A workload that moves the
+borrowed counters by less than the floor in every sample rather than once a round is the one shape the
+counters cannot see, and it would be left at the idle clock until utilisation or the power floor noticed
+it -- which is the 1.95-times case rather than a failure, and no such workload has been measured on this
+hardware: the smallest thing tried against it was an eight-token completion, and it moved 81981.
 
 ### What a switch costs a client
 
@@ -753,6 +761,17 @@ being usable until somebody intervenes.
   clock keeps the saved profile and retries after the backoff. A wake failure has its own backoff,
   separate from the pause a successful release arms. The one loop that retries a release, rather
   than a transition, asks six times and then stops.
+- **A transition started under traffic that is already running is the one that costs a client.** Every
+  switch takes the framebuffer away, the wake included. The wake followed two seconds later by an Xid 31
+  MMU fault in the process holding the card took 35 ms instead of the usual 1.8 ms, and with the phases
+  printed separately the fifty switches since say where that time cannot have been: the stop has cost at
+  most 25 µs and the release at most 8 µs, so 35 ms is the clock phase, a PLL using its whole 20 ms
+  `pll_wait` budget while the card's engines were already driving memory. Part of what was driving it was
+  this module's own keeper, whose polling used to accumulate under the counter floor and wake a resident
+  card every forty seconds whether anything had asked for the card or not; a floor that judges one sample
+  instead of a running total is what removes those. A wake caused by real work cannot be avoided, only
+  priced, and the line now naming the three phases is what makes the next occurrence say which one waited
+  instead of leaving it to be argued.
 - **A card that will not stay down stops being asked.** Being woken by the counters is the correct
   answer; being woken before the card has stayed down as long as the quiet period that put it there
   means the card was never idle, and asking it again a second later buys the register sequence and

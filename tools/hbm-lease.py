@@ -79,6 +79,15 @@ NVML_MIN_INTERVAL_S = 0.5
 # life climbing back to the busy clock -- every watt the documentation claims was measured at a floor
 # high enough that this did not happen.
 #
+# The floor is read by the module as a threshold on one sample, and that is what makes it a filter at
+# all.  Comparing a sample against a baseline that only accepted readings move lets 517 events a second
+# reach 8192 given enough time: the floor then paces the wakes instead of filtering them, and a card
+# whose resident framework had served nothing in hours was being brought back up every forty seconds to
+# have its clock raised -- one of those transitions arriving behind the request it was racing, and its
+# client taking the fault.  The module keeps a second rule for the case the magnitude cannot see, a card
+# doing real work at a rate below the floor: movement in every one of four consecutive samples is work
+# at any size, and three RPCs in one window once a second is not.
+#
 # The number is chosen between two measured ends and not from a feeling: 8192 is fifteen times the
 # noisiest keeper round seen and a tenth of the smallest movement any request has ever produced on this
 # hardware, which was 81981 events, from an eight-token completion.  The two ends are 517 or 545 and
