@@ -89,6 +89,20 @@ sed "s|@CONSTANTS@|${CONSTANTS_DST}|" "${KEEPER_UNIT_SRC}" \
 ok "Configured /etc/systemd/system/cmp-hbm-lease.service (keeper reads ${CONSTANTS_DST})"
 systemctl daemon-reload
 
+# Replacing the module while an old copy is loaded is a no-op for modprobe, and an
+# install that reports success while the previous .ko is still running is the same
+# silent-old-code failure as an old keeper.  Stop the keeper first: the floor it
+# armed lives in the module, and the lease file is recreated by the new one.
+systemctl stop cmp-hbm-lease.service 2>/dev/null || true
+if grep -q '^cmp_hbm_pm ' /proc/modules; then
+    if ! modprobe -r "${MODULE}"; then
+        warn "the running ${MODULE} would not unload, which usually means a card is still"
+        warn "holding its framebuffer stop. Reboot before using the newly built module."
+        systemctl start cmp-hbm-lease.service 2>/dev/null || true
+        exit 1
+    fi
+fi
+
 if ! modprobe "${MODULE}"; then
     # -ENODEV is the honest answer from the module on a box with no unlocked CMP in it, and
     # it says so in the log.  The other answer worth knowing about is a signature one:
@@ -118,8 +132,9 @@ fi
 # nothing, and the wattmeter cannot tell that apart from a feature that is working: the
 # cards sit at the busy clock either way.  Two seconds is the two consecutive reports
 # the module insists on before it believes one.
-if systemctl enable --now cmp-hbm-lease.service; then
-    ok "Lease keeper enabled and started"
+if systemctl enable cmp-hbm-lease.service &&
+   systemctl restart cmp-hbm-lease.service; then
+    ok "Lease keeper enabled and restarted"
 else
     warn "cmp-hbm-lease.service would not start: no card will lower its HBM clock"
     warn "(journalctl -u cmp-hbm-lease.service is where the reason is)"

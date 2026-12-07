@@ -551,8 +551,11 @@ def test_nothing_reaches_the_stop_request_without_an_answer_from_userspace():
     # measure the watts: pinning must not be reachable by accident on a used card.  The
     # third call below is the way out, and has its own test.
     sampling = between("static int sample_state", "static bool held_by_nvidia")
-    assert sampling.count("lease_allows(worker, now)") == 3, \
-        "one of the two ways onto the idle clock, or the re-ask while idle, no longer asks"
+    # Both ways onto the idle clock, the re-ask while an AUTO card is idle, and the same
+    # re-ask while a pinned card is idle: a force lease that ages out must take a pinned
+    # card back up too, not only a policy-granted one.
+    assert sampling.count("lease_allows(worker, now)") == 4, \
+        "one of the ways onto the idle clock, or one of the re-asks while idle, no longer asks"
     assert "write `force` to /sys/kernel/cmp_hbm_pm/lease" in sampling, \
         "the pinned idle clock has no lease to ask for and no way for an operator to say it is meant"
     # The file is write-only: what was said is read back next to the state it produced,
@@ -646,10 +649,11 @@ def test_the_keeper_refuses_rather_than_guessing():
     assert KEEPER.count("history") >= 4, "the rounds stopped accumulating"
     # It writes two things and reads nothing it could turn into a weapon: the lease, and the
     # counter floor the resident rule is armed with. Both are files the governor itself put in
-    # /sys, both are opened write-mostly with no create, and there is no way from here to a
-    # register -- no subprocess, no nvidia-smi, no /dev/nvidia0, no mmap. The floor is the
-    # second one and it is the keeper's because the noise it has to clear is the keeper's own
-    # polling: a policy whose two halves can be tuned apart is a policy that gets tuned wrong.
+    # /sys, and there is no way from here to a register -- no subprocess, no nvidia-smi, no
+    # /dev/nvidia0, no mmap. The floor is the second one and it is the keeper's because the
+    # noise it has to clear is the keeper's own polling: a policy whose two halves can be
+    # tuned apart is a policy that gets tuned wrong.  The one file it may create is the
+    # single-instance lock, which is not a governor input and is named for that purpose.
     assert 'os.open(path, os.O_WRONLY)' in KEEPER
     assert "SystemExit(75)" in KEEPER, "a missing lease file should exit for restart, not die"
     assert "/sys/module/cmp_hbm_pm/parameters/wake_events" in KEEPER, \
@@ -658,15 +662,26 @@ def test_the_keeper_refuses_rather_than_guessing():
     floor_writer = between("def ensure_wake_floor(", "def main(", KEEPER)
     assert 'open(path, "w"' in floor_writer, \
         "the keeper reads the floor and claims to have set it without writing it"
-    arming = between("The relaxed rule and the counter floor", "One line at the start", main)
-    assert "return None" in floor_writer and "clients_veto = True" in arming, \
-        "a resident rule that could not get its floor set stays relaxed anyway, which is the " \
-        "wobbling card rather than the quiet one"
+    assert "return None" in floor_writer, \
+        "a floor the governor would not take is a floor the keeper must report as missing"
+    # The floor is re-read every round and re-armed when a module reload takes it
+    # away.  A keeper that armed it once and kept the relaxed rule is the wobbling
+    # card the floor exists to stop, after a `modprobe -r`.
+    assert "current = read_wake_floor()" in main and \
+        "ensure_wake_floor(floor=floor_target, verbose=False)" in main, \
+        "the keeper no longer notices a reload that returned wake_events to zero"
+    assert "round_clients_veto = not want_relaxed" in main and \
+        "round_clients_veto = True" in main, \
+        "a resident rule without its floor is still being allowed to call a held card idle"
+    assert "take_instance_lock()" in main and "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)" in KEEPER, \
+        "two keepers can still run at once, which doubles the NVML rate the floor was measured as noise on"
+    assert "nvml.shutdown()" in main and "nvmlShutdown" in KEEPER, \
+        "a re-initialised NVML is a library that was never shut down"
     assert KEEPER.count('open(') <= 8, "the keeper has started opening things nobody named it to"
-    assert "O_CREAT" not in KEEPER and "O_RDWR" not in KEEPER, \
-        "the keeper opened something it should only ever read"
+    assert KEEPER.count("O_CREAT") == 1 and "os.O_RDWR | os.O_CREAT" in KEEPER, \
+        "the only file the keeper may create is the single-instance lock"
     imported = set(re.findall(r"^\s*(?:import|from) ([\w.]+)", KEEPER, re.M))
-    assert imported <= {"argparse", "ctypes", "os", "re", "sys", "time", "yaml"}, imported
+    assert imported <= {"argparse", "ctypes", "fcntl", "os", "re", "sys", "time", "yaml"}, imported
     # Its numbers are the project's numbers.
     keeper = GOVERNOR["keeper"]
     for key in ("interval_s", "window", "util_floor_pct", "power_floor_mw", "clients_veto"):
@@ -948,6 +963,25 @@ def test_the_relaxed_rule_arrives_with_its_counter_floor_or_does_not_arrive():
         "the floor is at or past the ceiling the governor refuses, so the rule would not start"
 
 
+def test_a_second_keeper_cannot_hold_the_same_machine(tmp_path):
+    """Two keepers double the NVML RPC rate the floor was measured as noise on.
+
+    The lock is what turns "one keeper per machine" from documentation into
+    something a hand-run `--loop` cannot get wrong beside the shipped service.
+    """
+    lease = repo.keeper()
+    if lease.fcntl is None:
+        pytest.skip("fcntl is not available on this host")
+    path = str(tmp_path / "keeper.lock")
+    first = lease.take_instance_lock(path)
+    assert first is not None, "the first keeper could not take a free lock"
+    try:
+        assert lease.take_instance_lock(path) is None, \
+            "a second keeper took the lock while the first still held it"
+    finally:
+        os.close(first)
+
+
 def test_the_keeper_names_a_card_from_bytes_it_can_prove():
     """Before the keeper can vouch for a card it has to know which card it is holding.
 
@@ -1167,7 +1201,13 @@ def test_the_lease_survives_being_installed():
     governor that does nothing, and a wattmeter cannot tell that apart from one that does.
     """
     assert "hbm-lease.py" in SETUP and "cmp-hbm-lease.service" in SETUP
-    assert "systemctl enable --now cmp-hbm-lease.service" in SETUP
+    # `enable --now` leaves an already-running service on the old script and constants.
+    # The installer has to restart it, and it has to unload a module it is replacing.
+    assert "systemctl enable cmp-hbm-lease.service" in SETUP and \
+        "systemctl restart cmp-hbm-lease.service" in SETUP, \
+        "an install over a running service leaves the old keeper in place"
+    assert 'modprobe -r "${MODULE}"' in SETUP, \
+        "an install over a loaded module leaves the old .ko in use"
     assert "lease none" in SETUP and "lease waived" in SETUP, \
         "the installer no longer checks that it got an answer out of the keeper"
     assert "@CONSTANTS@" in UNIT, "the unit does not know where the thresholds are, so the keeper cannot read them"
@@ -1310,6 +1350,16 @@ def test_a_failing_transition_is_not_tried_again_on_the_next_tick():
     backoff = between("static void cmp_hbm_backoff", "static int sample_state")
     assert "min(hbm->backoff_ms * 2U, (unsigned int)CMP_HBM_MAX_BACKOFF_MS)" in backoff, \
         "the backoff no longer grows, or no longer stops growing"
+    assert "if (hbm->retry_at && now < hbm->retry_at)" in backoff, \
+        "one failure can still double the backoff twice in the same sample"
+    wake = between("static void cmp_hbm_wake_backoff(struct cmp_hbm *hbm, u64 now)\n{",
+                   "static int sample_state")
+    assert "min(hbm->wake_backoff_ms * 2U, (unsigned int)CMP_HBM_MAX_BACKOFF_MS)" in wake, \
+        "the wake direction has no backoff of its own, or shares the release pause"
+    assert "if (hbm->wake_retry_at && now < hbm->wake_retry_at)" in wake, \
+        "one failed wake can still double the wake backoff twice in the same sample"
+    assert "hbm->retry_at" not in wake, \
+        "the wake backoff is still stored in the field a successful release arms"
     assert "#define CMP_HBM_MAX_BACKOFF_MS\t5000" in MODULE
     sampling = between("static int sample_state", "static bool held_by_nvidia")
     assert "cmp_hbm_backoff(hbm, now);" in sampling
@@ -1389,6 +1439,107 @@ def test_no_local_pointer_in_the_governor_is_read_before_anything_has_set_it():
     # And the one that got away from the compiler, pinned by name rather than by pattern.
     assert "s = &worker->stats;" in between(
         "static ssize_t status_show", "static struct kobj_attribute status_attr")
+
+
+def test_a_failed_wake_cannot_become_a_stop_release_storm():
+    """The failure the bench never caught: a wake that failed after fb_stop().
+
+    `hbm->idle` used to be set before the transition and cleared only on success, so
+    a failed wake left a busy card labelled idle.  The next sample saw traffic,
+    asked to wake it again, and the poll interval became the retry interval -- a
+    framebuffer stop and release every 20 ms, until one release did not come back.
+    The state is now read from the card, the PLL/refresh preconditions are checked
+    before the framebuffer is touched, and the wake has a backoff of its own.
+    """
+    transition = between("static int hbm_transition", "static void reset_state")
+    assert "cmp_hbm_transition_ready(hbm, bar)" in transition and \
+        transition.index("cmp_hbm_transition_ready(hbm, bar)") < transition.index("fb_stop(hbm, bar)"), \
+        "the PLL is being discovered after the framebuffer has already been stopped"
+    ready = between("static int cmp_hbm_transition_ready", "static void snapshot_stats")
+    assert "cmp_hbm_clock_state(hbm, bar, &idle)" in ready and \
+        "cmp_hbm_refresh_ready(hbm, bar)" in ready, \
+        "the preflight lost one of the two things it exists to check before fb_stop"
+
+    busy = between("static int go_busy", "static int go_idle")
+    assert busy.index("if (hbm->halted)") < busy.index("hbm_transition(hbm, bar, false)"), \
+        "go_busy is still willing to run a transition on a halted card"
+    assert busy.index("cmp_hbm_clock_state(hbm, bar, &actual_idle)") < \
+        busy.index("hbm_transition(hbm, bar, false)"), \
+        "the wake is acting on the idle bit rather than on the clock the card reports"
+    assert "wake transition waiting out the backoff after a failed one" in busy and \
+        "cmp_hbm_wake_backoff(hbm, ktime_get_ns())" in busy, \
+        "a failed wake is still retried on the next poll"
+    assert "hbm->wake_retry_at" in busy and "hbm->retry_at" not in busy, \
+        "a wake is waiting out the release pause instead of a wake backoff"
+    assert "hbm->profile = false" not in busy, \
+        "a failed clock read still throws away the only record of the busy clock"
+    assert "hbm->idle = true;" in busy and "hbm->baseline = false;" in busy, \
+        "an unreadable clock does not keep the card marked for another wake attempt"
+
+    idle = between("static int go_idle", "static bool read_counter")
+    assert idle.index("hbm->idle = false;") < idle.index("hbm_transition(hbm, bar, true)"), \
+        "go_idle is setting the idle bit before the hardware has agreed again"
+    assert "idle transition waiting out the backoff after a failed one" in idle
+    assert "hbm->idle = true;" in idle and "(void) go_busy(hbm, bar);" in idle, \
+        "a failed idle transition no longer restores a card that may be on the low clock"
+    assert "hbm->profile = false" not in idle, \
+        "a failed clock read after an idle attempt throws away the busy target"
+
+    clock = between("static int cmp_hbm_clock_state", "static int cmp_hbm_refresh_ready")
+    assert "hbm->fbpas & (1u << i)" in clock and "CMP_HBM_FBPAS" in clock, \
+        "the preflight reads only one FBPA while pll_wait checks them all"
+    assert "state != this_idle" in clock, \
+        "a card whose FBPAs disagree is allowed past the preflight"
+
+
+def test_the_release_ladder_is_fresh_for_every_halt():
+    """A recovered release used to leave its attempt counter at the number it took.
+
+    A card that came back on its sixth attempt started the next halt with six
+    attempts already spent, so the next release was given up on before it was asked
+    for once.  Every halt is a new debt and gets a new ladder.
+    """
+    halt = between("static void cmp_hbm_halt", "static u32 coeff_mhz")
+    assert "hbm->release_attempts = 0;" in halt and "hbm->release_deadline = 0;" in halt, \
+        "a new halt inherited the attempt count of the previous one"
+    ladder = between("static unsigned int retry_release", "static void sample_work")
+    success = ladder[ladder.index("if (!ret) {"):]
+    assert "hbm->release_attempts = 0;" in success and "hbm->release_deadline = 0;" in success, \
+        "a release that succeeded left the next halt with a shortened ladder"
+
+
+def test_the_pll_wait_is_bounded_and_says_unreadable_immediately():
+    """200000 un-delayed reads with the framebuffer stopped is not a wait, it is a hold.
+
+    The sequence that works takes microseconds.  A PLL that does not answer must be
+    reported as an error while the stop is still cheap, not after a spin that GSP-RM
+    can lose its memory in.
+    """
+    wait = between("static int pll_wait", "static int set_clock")
+    assert "for (poll = 0;; poll++)" in wait and "200000; poll++" not in wait, \
+        "the unbounded poll count is back"
+    assert "CMP_HBM_PLL_WAIT_US" in wait and "ktime_get_ns() >= deadline" in wait, \
+        "the PLL wait has no wall-clock bound"
+    assert "if (!readable(value))\n\t\t\t\treturn problem(hbm, -EIO, phase, reg, value);" in wait, \
+        "an unreadable register is being retried instead of reported"
+    assert "cond_resched()" in wait, "the wait cannot be scheduled around"
+    assert "#define CMP_HBM_PLL_WAIT_US\t\t20000" in MODULE
+
+
+def test_the_perf_table_reads_the_card_through_the_same_access_rules():
+    """status is cached fields; perf_table is the one reader that touches BAR0.
+
+    It used to copy a megabyte of PROM without a runtime-PM reference or the device
+    lock, so it could read a suspended card or interleave with a stop/PLL transition
+    and delay the handshake it was running beside.
+    """
+    show = between("static ssize_t perf_table_show", "static struct kobj_attribute perf_table_attr")
+    assert "pci_dev_trylock(worker->pdev)" in show, \
+        "the PROM copy can still race a transition"
+    assert "access_get(worker, false)" in show and "access_put(worker, pm)" in show, \
+        "the PROM copy can still read a runtime-suspended card"
+    assert show.index("pci_dev_trylock") < show.index("cmp_perf_table_fill"), \
+        "the access checks are after the copy they are meant to guard"
 
 
 def test_reading_the_status_files_can_be_refused_but_never_hung():

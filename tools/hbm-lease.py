@@ -34,8 +34,19 @@ import re
 import sys
 import time
 
+try:
+    import fcntl
+except ImportError:			# not a POSIX host: --loop refuses below
+    fcntl = None
+
 LEASE = "/sys/kernel/cmp_hbm_pm/lease"
 LIBRARY = "libnvidia-ml.so.1"
+# One keeper per machine.  Two of them are two NVML callers, and the rate that
+# was observed harmless is the rate *one* of them produces; the 0.2 s shadow that
+# preceded a stalled tensor-parallel worker was a second process, not a shorter
+# interval.  The service is the intended owner; a hand-run --loop takes the lock
+# and refuses rather than doubling the RPCs.
+LOCK_PATH = "/run/cmp-hbm-lease.lock"
 # Where the thresholds live, in the order they are tried.  The first is the checkout
 # this file was run from, which is the one a person editing `common/constants.yaml`
 # expects to take effect without reinstalling anything.  The second is where
@@ -200,6 +211,8 @@ class Nvml:
         # A non-zero return here is how NVML says no, and every call site below
         # treats it as "unknown", which means busy.
         self.lib.nvmlInit_v2.restype = ctypes.c_int
+        if hasattr(self.lib, "nvmlShutdown"):
+            self.lib.nvmlShutdown.restype = ctypes.c_int
         for name in ("nvmlDeviceGetCount_v2", "nvmlDeviceGetHandleByIndex_v2",
                      "nvmlDeviceGetPciInfo_v3", "nvmlDeviceGetUtilizationRates",
                      "nvmlDeviceGetPowerUsage"):
@@ -220,6 +233,21 @@ class Nvml:
         if self.lib.nvmlInit_v2() != 0:
             raise RuntimeError("NVML did not initialise: is the driver loaded, and is "
                                "this the user permitted to see the cards?")
+
+    def shutdown(self):
+        """Release the initialisation this object took.
+
+        The loop drops the library after a report it cannot make (a driver
+        reload, a card list nobody could read) and starts again from
+        nvmlInit_v2.  Dropping a ctypes handle calls dlclose; it does not undo
+        NVML's own initialisation, so the next round used to initialise a library
+        that had never been shut down.  A failure here is not worth replacing the
+        reason we were called.
+        """
+        try:
+            self.lib.nvmlShutdown()
+        except Exception:
+            pass
 
     def cards(self):
         count = ctypes.c_uint()
@@ -516,7 +544,51 @@ def emit(lines, path=LEASE):
         raise SystemExit(75)		# EX_TEMPFAIL: nothing at all got through
 
 
-def ensure_wake_floor(path=WAKE_FLOOR_PATH, floor=RESIDENT_WAKE_EVENTS):
+def take_instance_lock(path=LOCK_PATH):
+    """Hold the one-keeper lock for the lifetime of a --loop process.
+
+    Returns the open descriptor, or None when another keeper already has it.  The
+    lock is what keeps a hand-run `--loop` beside the shipped service from turning
+    three NVML calls a round into six: the rate this feature was measured safe at
+    is one caller's rate, and the 0.2 s shadow that preceded a stalled worker was
+    an extra process rather than a configuration.
+    """
+    if fcntl is None:
+        sys.stderr.write("hbm-lease: this host has no fcntl, so --loop cannot take the"
+                         " single-instance lock; refusing to run\n")
+        return None
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:
+        sys.stderr.write("hbm-lease: %s could not be opened (%s): refusing to run a keeper"
+                         " that cannot prove it is the only one\n" % (path, exc))
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        sys.stderr.write("hbm-lease: another keeper holds %s; refusing to run a second one.\n"
+                         "  Two keepers are twice the NVML RPC rate, and that rate is what this\n"
+                         "  feature was measured safe beside a serving workload at.\n" % path)
+        return None
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, ("%d\n" % os.getpid()).encode())
+    except OSError:
+        pass
+    return fd
+
+
+def read_wake_floor(path=WAKE_FLOOR_PATH):
+    """The floor the governor currently holds, or None when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return int(handle.read().strip() or "0")
+    except (OSError, ValueError):
+        return None
+
+
+def ensure_wake_floor(path=WAKE_FLOOR_PATH, floor=RESIDENT_WAKE_EVENTS, verbose=True):
     """Put a floor under the counters, or say why the relaxed rule cannot be run.
 
     Returns the floor actually in force, or None when it could not be established.
@@ -531,24 +603,33 @@ def ensure_wake_floor(path=WAKE_FLOOR_PATH, floor=RESIDENT_WAKE_EVENTS):
     having written to a path that does not exist would be the same bug the keeper was
     written to stop -- a policy half in place, invisible in the watts.
     """
-    try:
-        with open(path, encoding="utf-8") as handle:
-            current = int(handle.read().strip() or "0")
-        if current < floor:
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write("%d" % floor)
-            with open(path, encoding="utf-8") as handle:
-                current = int(handle.read().strip() or "0")
-    except (OSError, ValueError) as exc:
-        sys.stderr.write("hbm-lease: %s could not be set to %d (%s): the resident rule needs a"
-                         " counter floor and\n  the governor has none, so the client list stays a"
-                         " refusal. See\n  docs/HBM-PM.md, \"The resident card that stays down\".\n"
-                         % (path, floor, exc))
+    current = read_wake_floor(path)
+    if current is None:
+        if verbose:
+            sys.stderr.write("hbm-lease: %s could not be read; the resident rule needs a"
+                             " counter floor and\n  the governor has none, so the client list stays a"
+                             " refusal. See\n  docs/HBM-PM.md, \"The resident card that stays down\".\n"
+                             % path)
         return None
     if current < floor:
-        sys.stderr.write("hbm-lease: %s reads %d after being written %d: the floor did not take,\n"
-                         "  so the client list stays a refusal rather than a card that wobbles\n"
-                         % (path, current, floor))
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("%d" % floor)
+        except OSError as exc:
+            if verbose:
+                sys.stderr.write("hbm-lease: %s could not be set to %d (%s): the resident rule needs a"
+                                 " counter floor and\n  the governor has none, so the client list stays a"
+                                 " refusal. See\n  docs/HBM-PM.md, \"The resident card that stays down\".\n"
+                                 % (path, floor, exc))
+            return None
+        current = read_wake_floor(path)
+        if current is None:
+            return None
+    if current < floor:
+        if verbose:
+            sys.stderr.write("hbm-lease: %s reads %d after being written %d: the floor did not take,\n"
+                             "  so the client list stays a refusal rather than a card that wobbles\n"
+                             % (path, current, floor))
         return None
     return current
 
@@ -678,12 +759,11 @@ def main():
     # The relaxed rule and the counter floor are one setting, not two.  A shadow run is
     # exempt: it writes nothing to the governor, so it cannot wobble a card, and a
     # measurement of what the rule *would* have said must not change the machine.
+    want_relaxed = not clients_veto
+    floor_target = int(keeper.get("resident_wake_events", RESIDENT_WAKE_EVENTS))
     floor_in_force = None
-    if not clients_veto and args.lease != os.devnull:
-        floor_in_force = ensure_wake_floor(
-            floor=int(keeper.get("resident_wake_events", RESIDENT_WAKE_EVENTS)))
-        if floor_in_force is None:
-            clients_veto = True
+    if want_relaxed and args.lease != os.devnull:
+        floor_in_force = ensure_wake_floor(floor=floor_target)
     # One line at the start of the process naming the file the floors came from, the
     # numbers actually in force, and the rule about clients.  The keeper's failure mode
     # is invisible in the watts: a keeper that read nothing answers `busy` exactly like a
@@ -691,18 +771,20 @@ def main():
     # first kind.  What it read has to be in the journal rather than inferred from the
     # unit's command line, and so does which rule it is running: a shadow run and the
     # shipped one differ only in that rule, and look identical in the lease file.
+    strict_start = not want_relaxed or (args.lease != os.devnull and floor_in_force is None)
     sys.stderr.write("hbm-lease: floors from %s: util>%d%% or power>%dmW%s means busy, %d"
                      " rounds %.1fs apart\n"
                      % (read_from, floors["util_floor_pct"], floors["power_floor_mw"],
-                        " or any client" if clients_veto else
+                        " or any client" if strict_start else
                         " (clients reported, not a veto)",
                         window, interval))
     sys.stderr.write("hbm-lease: cross-card rule %s, counter floor in force %s\n"
                      % ("a busy neighbour holds this card busy" if peer_veto else
                         "off (--no-peer-veto): a card may come down while its neighbour works",
                         floor_in_force if floor_in_force is not None else
-                        "unset, the strict counter rule" if clients_veto else
-                        "FAILED to set"))
+                        "unset, the strict counter rule" if not want_relaxed else
+                        "shadow run: not armed, no lease is written" if args.lease == os.devnull else
+                        "not yet, the client list is a refusal until it is armed"))
 
     # Opened once, before the loop and before NVML: the trace is the whole point of a
     # shadow run, so a path that cannot be written is a reason not to start, and an
@@ -720,14 +802,42 @@ def main():
                              " nothing\n" % (args.trace, exc))
             return 1
 
+    lock_fd = None
+    if args.loop:
+        lock_fd = take_instance_lock()
+        if lock_fd is None:
+            return 1
     nvml = None
     history = {}
+    floor_announced = floor_in_force is not None
     while True:
         try:
+            # The floor is a property of the module, and the module can be
+            # reloaded while this process keeps running.  A reload returns
+            # wake_events to 0, and the resident rule without its floor is the
+            # card that changes state once a second for no watts.  Re-read it
+            # every round; write only when it has been lost, because writing it
+            # reschedules the governor.
+            round_clients_veto = not want_relaxed
+            if want_relaxed and args.lease != os.devnull:
+                current = read_wake_floor()
+                if current is not None and current < floor_target:
+                    current = ensure_wake_floor(floor=floor_target, verbose=False)
+                if current is None or current < floor_target:
+                    round_clients_veto = True
+                    if floor_announced is not False:
+                        sys.stderr.write("hbm-lease: counter floor %d is not in force; using"
+                                         " the strict client rule until it can be armed\n"
+                                         % floor_target)
+                        floor_announced = False
+                elif floor_announced is not True:
+                    sys.stderr.write("hbm-lease: counter floor %d is in force; resident rule"
+                                     " armed\n" % current)
+                    floor_announced = True
             if nvml is None:
                 nvml = Nvml()
                 history = {}
-            lines = report(floors, window, nvml, history, clients_veto, peer_veto)
+            lines = report(floors, window, nvml, history, round_clients_veto, peer_veto)
             if trace:
                 # One line per card per round, unconditionally: a file that records only
                 # the changes cannot answer the question a shadow run is run to ask, which
@@ -742,6 +852,8 @@ def main():
             # clock.  Silence here is the correct failure.  The handle is dropped
             # so the next round starts from an initialised library again.
             sys.stderr.write("hbm-lease: %s\n" % exc)
+            if nvml is not None:
+                nvml.shutdown()
             nvml = None
             if not args.loop:
                 return 1
@@ -751,6 +863,8 @@ def main():
             continue
         for bus, state, note in lines:
             print("%s %s %s" % (bus, state, note))
+        if nvml is not None:
+            nvml.shutdown()
         return 0
 
 

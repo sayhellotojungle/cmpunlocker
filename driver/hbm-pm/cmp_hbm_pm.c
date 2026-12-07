@@ -184,6 +184,15 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
  * the hardware is not answering at all, which is the only thing worth discovering
  * here, and short enough to hold inside the device lock while saying so. */
 #define CMP_FB_WAIT_SLEEP_ROUNDS	40
+/* How long one PLL lock/coefficient wait may hold a stopped framebuffer.  The
+ * sequence this waits for is measured in microseconds on every transition that
+ * works, so a bound in milliseconds is already generous; the old 200000
+ * un-delayed reads could hold the framebuffer for seconds on a card whose PLL was
+ * not answering, which is the window GSP-RM needs to lose its own route to
+ * memory.  The delay is what lets the CPU be scheduled while the hardware is
+ * given its chance to lock. */
+#define CMP_HBM_PLL_WAIT_US		20000
+#define CMP_HBM_PLL_WAIT_RESCHED	256
 /* How long a release that a halt has latched behind it waits before it is
  * attempted again, and how many times this module asks before it calls the card
  * dead.  The first rung is a second rather than a poll interval because what is
@@ -284,9 +293,15 @@ struct cmp_hbm {
 	 * this module had asked to clear -- was not printed anywhere. */
 	u32 fb_req, fb_ack;
 	/* Do not attempt another idle transition before this time: set after a
-	 * transition this module did not like, and the reason it is not a loop. */
+	 * transition this module did not like, and the reason it is not a loop.
+	 * The wake direction has its own pair because a release that succeeded
+	 * leaves `retry_at` in the future to keep the card from being lowered
+	 * immediately; that pause is not a reason to leave a woken card at the
+	 * idle clock. */
 	u64 retry_at;
 	unsigned int backoff_ms;
+	u64 wake_retry_at;
+	unsigned int wake_backoff_ms;
 	/* Last failed hardware check, for the worker's rate-limited log. */
 	const char *reason;
 	u32 reg, value;
@@ -419,6 +434,8 @@ static bool log_transitions = true;
 
 static void cmp_hbm_requeue(unsigned long delay);
 static void cmp_hbm_resync(void);
+static void cmp_hbm_backoff(struct cmp_hbm *hbm, u64 now);
+static void cmp_hbm_wake_backoff(struct cmp_hbm *hbm, u64 now);
 static bool read_counter(struct cmp_hbm *hbm, void __iomem *bar, unsigned int slot,
 			 struct cmp_hbm_counter *c);
 static int counters_moved(struct cmp_hbm *hbm, void __iomem *bar);
@@ -527,6 +544,12 @@ static void cmp_hbm_halt(struct cmp_hbm *hbm, int error, const char *what)
 	hbm->halted = true;
 	hbm->halt_reason = what;
 	hbm->halt_error = error;
+	/* Every halt gets a fresh ladder.  The counter is the number of times this
+	 * card has been asked since the halt, not a lifetime total: a card that
+	 * recovered on its sixth attempt used to leave the counter at six, so the
+	 * next halt gave up before asking once. */
+	hbm->release_attempts = 0;
+	hbm->release_deadline = 0;
 	/* Only a card this module still holds the stop of owes a release.  A halt
 	 * that left the framebuffer running has been given back everything that was
 	 * taken from it, and the release of a card that is not answering is not the
@@ -589,6 +612,94 @@ static bool firmware_booted(void __iomem *bar)
 
 	return readable(gfw) && readable(gsp) && (gfw & 0xff) == 0xff &&
 	       ((gsp & 7) == 3 || (gsp & 7) == 5);
+}
+
+/* What clock the card is actually on, read from the card rather than remembered
+ * from the last transition this module intended.  `idle` used to be an intent:
+ * go_idle() set it before touching the hardware and every error path but a halt
+ * left it set, so a failed wake looked like an idle card to the next sample and
+ * the next sample asked for the same wake again.  The answer this returns is the
+ * one the transition code is allowed to act on. */
+static int cmp_hbm_clock_state(struct cmp_hbm *hbm, void __iomem *bar, bool *idle)
+{
+	unsigned int i;
+	bool have = false, state = false;
+
+	if (!hbm->profile)
+		return -EAGAIN;
+	/* Every accessible controller has to agree.  Reading only the first one
+	 * would let a partially moved card pass the preflight, and pll_wait()
+	 * checks them all after the write anyway. */
+	for (i = 0; i < CMP_HBM_FBPAS; i++) {
+		u32 addr, coeff, cfg;
+		bool this_idle;
+
+		if (!(hbm->fbpas & (1u << i)))
+			continue;
+		addr = fbpa(i);
+		coeff = readl(bar + addr + CMP_PLL_COEFF);
+		cfg = readl(bar + addr + CMP_PLL_CFG);
+		if (!readable(coeff) || !readable(cfg) ||
+		    (cfg & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS |
+			     (1u << 7) | (1u << 10))) != (CMP_PLL_LOCK | 1))
+			return problem(hbm, -EIO, "HBM PLL not ready for transition",
+				       addr + CMP_PLL_CFG, cfg);
+		if (coeff == hbm->busy_coeff) {
+			this_idle = false;
+		} else if (coeff == hbm->idle_coeff) {
+			this_idle = true;
+		} else {
+			return problem(hbm, -EIO, "HBM PLL configuration changed",
+				       addr + CMP_PLL_COEFF, coeff);
+		}
+		if (!have) {
+			state = this_idle;
+			have = true;
+		} else if (state != this_idle) {
+			return problem(hbm, -EIO, "HBM PLL state differs across FBPA",
+				       addr + CMP_PLL_COEFF, coeff);
+		}
+	}
+	if (!have)
+		return problem(hbm, -EAGAIN, "no accessible memory controllers",
+			       CMP_FBPA_BASE + CMP_PLL_CFG, 0);
+	*idle = state;
+	return 0;
+}
+
+/* The refresh registers are read before the framebuffer is taken away, so a card
+ * whose refresh block has stopped answering is refused while it is still running
+ * normally.  retune_refresh() keeps its own readback checks for the writes. */
+static int cmp_hbm_refresh_ready(struct cmp_hbm *hbm, void __iomem *bar)
+{
+	unsigned int i;
+
+	for (i = 0; i < CMP_HBM_FBPAS; i++) {
+		u32 addr, value;
+
+		if (!(hbm->fbpas & (1u << i)))
+			continue;
+		addr = fbpa(i) + CMP_REFRESH;
+		value = readl(bar + addr);
+		if (!readable(value))
+			return problem(hbm, -EIO, "refresh read failed", addr, value);
+	}
+	return 0;
+}
+
+/* Both preconditions are read-only, and both are checked before fb_stop().  The
+ * old order took the framebuffer away first and discovered an unknown PLL inside
+ * set_clock(), so every refusal of that kind cost a stop/release pair and a
+ * failure in go_busy() could ask for it again on the next poll. */
+static int cmp_hbm_transition_ready(struct cmp_hbm *hbm, void __iomem *bar)
+{
+	bool idle;
+	int ret;
+
+	ret = cmp_hbm_clock_state(hbm, bar, &idle);
+	if (ret)
+		return ret;
+	return cmp_hbm_refresh_ready(hbm, bar);
 }
 
 static void snapshot_stats(struct cmp_hbm_worker *worker)
@@ -709,25 +820,37 @@ static int pll_wait(struct cmp_hbm *hbm, void __iomem *bar, u32 coeff,
 {
 	unsigned int i, poll;
 	u32 expected = CMP_PLL_LOCK | 1 | (bypass ? CMP_PLL_BYPASS : 0);
+	u64 deadline = ktime_get_ns() + (u64)CMP_HBM_PLL_WAIT_US * 1000;
 
 	for (i = 0; i < CMP_HBM_FBPAS; i++) {
 		u32 reg = fbpa(i) + CMP_PLL_CFG, value = 0;
 
 		if (!(hbm->fbpas & (1u << i)))
 			continue;
-		for (poll = 0; poll < 200000; poll++) {
+		for (poll = 0;; poll++) {
 			reg = fbpa(i) + CMP_PLL_CFG;
 			value = readl(bar + reg);
-			if (!readable(value) ||
-			    (value & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS | (1u << 7))) != expected)
-				continue;
-			reg = fbpa(i) + CMP_PLL_COEFF;
-			value = readl(bar + reg);
-			if (value == coeff)
-				break;
+			/* A register that reads back unreadable is not a PLL that is
+			 * about to lock: it is the answer the wait exists to report, and
+			 * continuing to ask for another 200000 reads only extends the
+			 * time the framebuffer is stopped. */
+			if (!readable(value))
+				return problem(hbm, -EIO, phase, reg, value);
+			if ((value & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS | (1u << 7))) ==
+			    expected) {
+				reg = fbpa(i) + CMP_PLL_COEFF;
+				value = readl(bar + reg);
+				if (!readable(value))
+					return problem(hbm, -EIO, phase, reg, value);
+				if (value == coeff)
+					break;
+			}
+			if (ktime_get_ns() >= deadline)
+				return problem(hbm, -ETIMEDOUT, phase, reg, value);
+			if (!(poll % CMP_HBM_PLL_WAIT_RESCHED))
+				cond_resched();
+			udelay(1);
 		}
-		if (poll == 200000)
-			return problem(hbm, -ETIMEDOUT, phase, reg, value);
 	}
 	return 0;
 }
@@ -747,7 +870,8 @@ static int set_clock(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 		return problem(hbm, -EIO, "HBM PLL configuration changed",
 			       hbm->first_fbpa + CMP_PLL_COEFF, old);
 	if (!readable(cfg) ||
-	    (cfg & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS | (1u << 7))) != (CMP_PLL_LOCK | 1))
+	    (cfg & (CMP_PLL_LOCK | 1 | CMP_PLL_BYPASS |
+		     (1u << 7) | (1u << 10))) != (CMP_PLL_LOCK | 1))
 		return problem(hbm, -EIO, "HBM PLL not ready for transition",
 			       hbm->first_fbpa + CMP_PLL_CFG, cfg);
 	if (value == old)
@@ -975,7 +1099,16 @@ static int fb_proved_busy(struct cmp_hbm *hbm, void __iomem *bar)
 
 static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 {
-	int ret = fb_stop(hbm, bar), resumed;
+	int ret, resumed;
+
+	if (hbm->halted)
+		return -EIO;
+	/* Refuse a card whose PLL or refresh block cannot be named before this
+	 * takes its framebuffer away, not after.  Everything here is a read. */
+	ret = cmp_hbm_transition_ready(hbm, bar);
+	if (ret)
+		return ret;
+	ret = fb_stop(hbm, bar);
 
 	/* Nothing has been changed yet, and here is the last chance to find out
 	 * that the card should not have been asked at all. */
@@ -1042,6 +1175,10 @@ static void reset_state(struct cmp_hbm *hbm)
 	hbm->flaps = 0;
 	hbm->idle_since = 0;
 	hbm->busy_since = 0;
+	/* A firmware reload or a card coming back from suspend is a new chance
+	 * to ask; a wake backoff earned before it no longer describes this card. */
+	hbm->wake_backoff_ms = 0;
+	hbm->wake_retry_at = 0;
 	/* Keep the saved profile until the idle settings and our stop are clear. */
 	if (!hbm->idle && !hbm->fb_stopped)
 		hbm->profile = false;
@@ -1049,22 +1186,102 @@ static void reset_state(struct cmp_hbm *hbm)
 
 static int go_busy(struct cmp_hbm *hbm, void __iomem *bar)
 {
+	bool actual_idle;
+	u64 now;
 	int ret;
 
+	if (hbm->halted)
+		return -EIO;
 	if (!hbm->idle && !hbm->fb_stopped)
 		return 0;
 	if (!firmware_booted(bar))
 		return -EAGAIN;
+	/* The intent can be stale.  Ask the card first: a card that is already at
+	 * the busy clock needs no framebuffer handshake at all, and one whose PLL
+	 * cannot be named is not a card to take the framebuffer away from and then
+	 * discover that in set_clock(). */
+	if (hbm->profile) {
+		ret = cmp_hbm_clock_state(hbm, bar, &actual_idle);
+		if (ret) {
+			int clock_error = ret;
+
+			hbm->baseline = false;
+			/* Keep the saved profile: it is the only record of the clock
+			 * this wake is trying to restore, and re-capturing while the
+			 * card may be on the idle clock would adopt the low clock as
+			 * busy.  The framebuffer is still the one thing that must be
+			 * released, and that does not need the PLL. */
+			hbm->idle = true;
+			if (hbm->fb_stopped) {
+				ret = fb_start(hbm, bar);
+				if (ret) {
+					hbm->idle = false;
+					cmp_hbm_halt(hbm, ret, hbm->reason ? hbm->reason :
+						     "fb resume failed");
+					return ret;
+				}
+			}
+			cmp_hbm_wake_backoff(hbm, ktime_get_ns());
+			return clock_error;
+		}
+		hbm->idle = actual_idle;
+		if (!actual_idle) {
+			/* A stop this module still holds is released without a clock
+			 * change; the clock is already where the wake was trying to
+			 * get to. */
+			if (!hbm->fb_stopped)
+				return 0;
+			ret = fb_start(hbm, bar);
+			if (ret) {
+				hbm->idle = false;
+				cmp_hbm_halt(hbm, ret, hbm->reason ? hbm->reason :
+					     "fb resume failed");
+			}
+			return ret;
+		}
+	}
+	now = ktime_get_ns();
+	if (hbm->wake_retry_at && now < hbm->wake_retry_at)
+		return problem(hbm, -EAGAIN,
+			       "wake transition waiting out the backoff after a failed one",
+			       0, hbm->wake_backoff_ms);
 	ret = hbm_transition(hbm, bar, false);
-	if (!ret)
+	if (!ret) {
 		hbm->idle = false;
+		hbm->wake_backoff_ms = 0;
+		hbm->wake_retry_at = 0;
+		return 0;
+	}
+	if (hbm->halted)
+		return ret;
+	/* A failed transition must not leave the next sample believing the card is
+	 * still where this one intended to put it.  If the card says it is already
+	 * busy, the wake is done; if it says idle, or cannot be named, the next
+	 * attempt waits and the card stays marked idle so the sample keeps asking. */
+	if (!cmp_hbm_clock_state(hbm, bar, &actual_idle)) {
+		hbm->idle = actual_idle;
+	} else {
+		hbm->idle = true;
+		hbm->baseline = false;
+	}
+	if (hbm->idle)
+		cmp_hbm_wake_backoff(hbm, ktime_get_ns());
 	return ret;
 }
 
 static int go_idle(struct cmp_hbm *hbm, void __iomem *bar)
 {
+	bool actual_idle;
+	u64 now;
 	int ret;
 
+	if (hbm->halted)
+		return -EIO;
+	now = ktime_get_ns();
+	if (hbm->retry_at && now < hbm->retry_at)
+		return problem(hbm, -EAGAIN,
+			       "idle transition waiting out the backoff after a failed one",
+			       0, hbm->backoff_ms);
 	/* MDIV is retained, so the two clocks compare as divider pairs; asking
 	 * for an idle clock above the busy one would raise the clock to lower
 	 * the power. */
@@ -1084,13 +1301,51 @@ static int go_idle(struct cmp_hbm *hbm, void __iomem *bar)
 		return problem(hbm, -EAGAIN,
 			       "HBM idle refused: activity at the moment of the stop request",
 			       0, hbm->active_counters);
-	hbm->idle_coeff = idle_coeff(hbm);
-	hbm->idle = true;
-	ret = hbm_transition(hbm, bar, true);
-	if (ret) {
-		go_busy(hbm, bar);
-		hbm->baseline = false;
+	if (hbm->profile) {
+		ret = cmp_hbm_clock_state(hbm, bar, &actual_idle);
+		if (ret) {
+			cmp_hbm_backoff(hbm, ktime_get_ns());
+			return ret;
+		}
+		if (actual_idle) {
+			hbm->idle = true;
+			return 0;
+		}
 	}
+	hbm->idle_coeff = idle_coeff(hbm);
+	/* A card whose cached busy clock is already the idle clock has nothing to
+	 * lower.  That happens when a failed transition left the card low and the
+	 * profile was recaptured from its registers; asking for the stop/release
+	 * pair anyway would be a switch with no clock change at all. */
+	if (hbm->idle_coeff == hbm->busy_coeff)
+		return problem(hbm, -EINVAL, "HBM idle target equals the busy clock", 0, 0);
+	/* `idle` is not set until the card has said so.  The old code set the
+	 * intent here, so every failure that did not halt left a busy card
+	 * labelled idle and the next sample asked to wake it again. */
+	hbm->idle = false;
+	ret = hbm_transition(hbm, bar, true);
+	if (!ret) {
+		hbm->idle = true;
+		hbm->backoff_ms = 0;
+		hbm->retry_at = 0;
+		return 0;
+	}
+	hbm->baseline = false;
+	if (!hbm->halted) {
+		if (!cmp_hbm_clock_state(hbm, bar, &actual_idle))
+			hbm->idle = actual_idle;
+		else
+			hbm->idle = true;
+		if (hbm->idle) {
+			/* Restoring the busy clock is the safe direction: a
+			 * backoff earned by a failed idle attempt must not
+			 * keep a card on the low clock. */
+			hbm->retry_at = 0;
+			hbm->backoff_ms = 0;
+			(void) go_busy(hbm, bar);
+		}
+	}
+	cmp_hbm_backoff(hbm, ktime_get_ns());
 	return ret;
 }
 
@@ -1302,10 +1557,36 @@ static int lease_allows(struct cmp_hbm_worker *worker, u64 now)
  * standing in front of all of them. */
 static void cmp_hbm_backoff(struct cmp_hbm *hbm, u64 now)
 {
+	/* go_busy()/go_idle() apply the backoff where the failure happened, and
+	 * the sampling path applies it again when it sees the error.  One failure
+	 * is one rung: without this guard the same sample would double the wait
+	 * twice. */
+	if (hbm->retry_at && now < hbm->retry_at)
+		return;
 	hbm->backoff_ms = hbm->backoff_ms ?
 		min(hbm->backoff_ms * 2U, (unsigned int)CMP_HBM_MAX_BACKOFF_MS) :
 		CMP_HBM_DEFAULT_POLL_MS;
 	hbm->retry_at = now + (u64)hbm->backoff_ms * 1000000;
+}
+
+/* The same rung, for the other direction.
+ *
+ * A release that succeeded leaves `retry_at` in the future on purpose: the card
+ * has just lost and regained its framebuffer path, and lowering its clock again
+ * inside that pause is exactly what wedged it.  A wake has the opposite safety
+ * argument -- the card is on the low clock and somebody is asking for it -- so
+ * sharing the field would make a client wait out a pause that exists to stop the
+ * clock going down, not to stop it coming up.  The wake still gets a backoff of
+ * its own, because the failure it guards against is real: a stop/release pair
+ * every poll is what took a card away. */
+static void cmp_hbm_wake_backoff(struct cmp_hbm *hbm, u64 now)
+{
+	if (hbm->wake_retry_at && now < hbm->wake_retry_at)
+		return;
+	hbm->wake_backoff_ms = hbm->wake_backoff_ms ?
+		min(hbm->wake_backoff_ms * 2U, (unsigned int)CMP_HBM_MAX_BACKOFF_MS) :
+		CMP_HBM_DEFAULT_POLL_MS;
+	hbm->wake_retry_at = now + (u64)hbm->wake_backoff_ms * 1000000;
 }
 
 static int sample_state(struct cmp_hbm_worker *worker, u64 now)
@@ -1346,8 +1627,22 @@ static int sample_state(struct cmp_hbm_worker *worker, u64 now)
 			if (ret)
 				return ret;
 		}
-		if (hbm->idle)
+		if (hbm->idle) {
+			/* A pinned clock is still a lease, and a lease is asked for
+			 * while the card stays there, not only on the way in.  The
+			 * early return here used to leave a force lease aging out with
+			 * the card still on the low clock. */
+			if (!lease_ms) {
+				problem(hbm, -EPERM,
+					"idle clock pinned with no lease to ask: write `force` to /sys/kernel/cmp_hbm_pm/lease, or unset lease_ms=0",
+					0, 0);
+				return go_busy(hbm, bar);
+			}
+			ret = lease_allows(worker, now);
+			if (ret)
+				return go_busy(hbm, bar);
 			return 0;
+		}
 		/* Even an operator-specified idle clock goes through the lease:
 		 * pinning is how the watts are measured, and it should not be
 		 * possible to do that by accident on a card somebody is using.
@@ -1446,6 +1741,8 @@ static int sample_state(struct cmp_hbm_worker *worker, u64 now)
 		if (!ret) {
 			hbm->backoff_ms = 0;
 			hbm->retry_at = 0;
+			hbm->wake_backoff_ms = 0;
+			hbm->wake_retry_at = 0;
 		}
 		return ret;
 	}
@@ -1787,8 +2084,32 @@ static unsigned int retry_release(struct cmp_hbm_worker *worker, u64 now, bool f
 		hbm->halt_reason = NULL;
 		hbm->halt_error = 0;
 		hbm->owes_release = false;
-		hbm->idle = false;
 		hbm->fb_stopped = false;
+		/* The release says the framebuffer is running again, not which clock
+		 * the rolled-back PLL was left on.  Read that from the card; otherwise
+		 * a card whose idle transition failed after the clock had moved came
+		 * back as "busy" while still at 540 MHz and no later wake would raise
+		 * it, because go_busy() has nothing to do with idle=false.  If the
+		 * read fails, keep the profile and mark the card idle: the release
+		 * already made it usable, and the next sample can still correct the
+		 * clock. */
+		{
+			bool actual_idle;
+
+			if (!cmp_hbm_clock_state(hbm, worker->bar, &actual_idle))
+				hbm->idle = actual_idle;
+			else
+				hbm->idle = true;
+		}
+		hbm->release_attempts = 0;
+		hbm->release_deadline = 0;
+		/* The wake backoff was earned by the wake that failed before the
+		 * halt; the release ladder has since been the only thing touching
+		 * this card, and the card is now readable again.  A client arriving
+		 * at the low clock should not wait out a pause from a failure the
+		 * release has already answered. */
+		hbm->wake_backoff_ms = 0;
+		hbm->wake_retry_at = 0;
 		hbm->reason = NULL;
 		worker->halt_logged = false;
 		reset_state(hbm);
@@ -1849,8 +2170,29 @@ static void sample_work(struct work_struct *work)
 			 * is asleep.  This is the case the ladder's deadline exists for:
 			 * without it a suspended card holds the loop open forever without
 			 * ever advancing a rung. */
-			if (READ_ONCE(worker->hbm.halted))
-				delay = worker->hbm.backoff_ms ?: cmp_release_pause_ms[0];
+			if (READ_ONCE(worker->hbm.halted) &&
+			    READ_ONCE(worker->hbm.owes_release)) {
+				u64 now = ktime_get_ns();
+
+				if (READ_ONCE(worker->hbm.release_attempts) >=
+						CMP_HBM_RELEASE_ATTEMPTS ||
+				    (worker->hbm.release_deadline &&
+				     now >= worker->hbm.release_deadline)) {
+					WRITE_ONCE(worker->hbm.owes_release, false);
+					pci_emerg(worker->pdev,
+						  "cmp_hbm_pm: release given up on after %u attempts: the framebuffer is still stopped and this module cannot start it, which is a card nobody can use. This one needs a GPU reset (`nvidia-smi -i <index> -r`), not a module reload: a reloaded module would find the same stop request held. fb_req=%#x fb_ack=%#x\n",
+						  worker->hbm.release_attempts,
+						  worker->hbm.fb_req, worker->hbm.fb_ack);
+					snapshot_stats(worker);
+					delay = 0;
+				} else {
+					delay = worker->hbm.backoff_ms ?:
+						cmp_release_pause_ms[0];
+				}
+			} else if (READ_ONCE(worker->hbm.halted)) {
+				delay = worker->hbm.backoff_ms ?:
+					cmp_release_pause_ms[0];
+			}
 		}
 		worker->last_access = pm < 0 ? pm : 0;
 		device_unlock(&worker->pdev->dev);
@@ -2626,7 +2968,32 @@ static ssize_t perf_table_show(struct kobject *kobj, struct kobj_attribute *attr
 		return scnprintf(buf, PAGE_SIZE,
 				 "perf table unavailable: the worker list is being held by another read or a policy change; read it again\n");
 	list_for_each_entry(worker, &workers, node) {
-		int ret = cmp_perf_table_fill(worker, &table);
+		int pm, ret;
+
+		/* The PROM lives behind the same BAR as the stop handshake and the PLL,
+		 * and a card that is runtime-suspended must not be read at all.  The
+		 * status file touches only cached fields; this file is the one reader
+		 * that reaches the card, so it is the one that has to ask for access
+		 * and take the device lock like the transition path does.  A card
+		 * whose driver is busy with something it cannot be interrupted for is
+		 * reported as unavailable rather than waited on. */
+		if (!pci_dev_trylock(worker->pdev)) {
+			len += scnprintf(buf + len, PAGE_SIZE - len,
+					 "%s perf table: unavailable: the device lock is held by another operation; read it again\n",
+					 pci_name(worker->pdev));
+			continue;
+		}
+		pm = access_get(worker, false);
+		if (pm < 0) {
+			pci_dev_unlock(worker->pdev);
+			len += scnprintf(buf + len, PAGE_SIZE - len,
+					 "%s perf table: unavailable: the device is not active (%d)\n",
+					 pci_name(worker->pdev), pm);
+			continue;
+		}
+		ret = cmp_perf_table_fill(worker, &table);
+		access_put(worker, pm);
+		pci_dev_unlock(worker->pdev);
 
 		if (ret)
 			len += scnprintf(buf + len, PAGE_SIZE - len,

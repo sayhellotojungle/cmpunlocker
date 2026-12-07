@@ -192,7 +192,12 @@ clock moved during it: `switches` was unmoved until that container went down, th
 no card halted, so what it measures is NVML and GSP-RM rather than this module, and the cause of the
 worker's stall was not isolated. The shipped rate is the rate observed harmless here, and it is a
 limit rather than a preference: one keeper per machine, and do not raise its rate on a box somebody
-is using.
+is using. `--loop` takes `/run/cmp-hbm-lease.lock` and refuses to start beside another instance.
+
+The counter floor lives in the module, so a `modprobe -r cmp_hbm_pm` resets `wake_events` to zero
+while the keeper keeps running. The keeper re-reads the parameter every round and restores it when
+it has been lost; until then, that round uses the strict client rule. `tools/hbm-pm-setup.sh` stops
+the old keeper and unloads the old module before installing a new one.
 
 ## Reading what it is doing
 
@@ -291,6 +296,7 @@ last reason is printed at the end of the line, and the reasons worth knowing:
 | `HBM idle refused: activity at the moment of the stop request` | The counters moved between the sample that decided and the instruction to stop. This is the check that runs last before the write, and it is why the transition did not happen under a card that had just started working. |
 | `HBM counter re-armed after FB stop` | Firmware changed what a counter watches after the stop was granted, which is firmware doing something with the memory. The stop is released and the PLL is never touched. |
 | `idle transition waiting out the backoff after a failed one` | A transition failed recently and the governor is not hammering the card for one. The value is the current backoff in ms; it doubles up to 5 s and resets as soon as the card is seen working. |
+| `wake transition waiting out the backoff after a failed one` | A wake transition failed recently. The next attempt waits for its own backoff, separate from the pause a successful release arms. The value is the current backoff in ms. |
 | `waiting for GFW boot` | The card's firmware is not far enough along for a clock switch to be safe. Normal at boot and after a driver reload. |
 | `FB stop ACK timeout` | The framebuffer did not acknowledge the stop. The stop request is withdrawn, the PLL is never touched, and the card goes on its backoff. |
 | `HBM FB resume request still held`, `HBM FB resume ACK timeout`, `HBM FB resume request unreadable` | The way back failed: the memory is still stopped and this module cannot start it. The card line reads `halted release owed n/6`; `dmesg` has one `KERN_EMERG` line for the halt and one `KERN_WARNING` per attempt, 1 s, 2 s, 5 s, 10 s, 30 s and 30 s apart. The governor is off this card while that ladder runs, and the card's own firmware normally reports it inside the window with `Xid 119`, a timeout waiting for an RPC response. Save `dmesg` first — it is the evidence. A card still halted once the ladder is spent needs a GPU reset (`nvidia-smi -i <index> -r`): reloading the module finds the same stop request held, so a reload is not the remedy, and the reset returns the card to the driver while leaving the halt in place. Retrying every 20 ms rather than on a ladder is what turned one failed release into five minutes of a dead card. |
@@ -308,7 +314,9 @@ reads that table out of the card instead of inferring it from what `nvidia-smi` 
 it decodes the VBIOS container sitting in the PROM window of BAR0, by the same walk
 `gpu-unlock 3.0` uses to find the image it edits. It writes nothing, to the card or to the image,
 and it takes about 0.7 s here, which is why it is a file of its own rather than more lines in
-`status`, where somebody would pay a megabyte to ask what clock a card is at.
+`status`, where somebody would pay a megabyte to ask what clock a card is at. The copy takes a
+runtime-PM reference and the device lock; a suspended, unbound, or busy card answers
+`perf table unavailable`.
 
 ```
 0000:05:00.0 perf table 0x60: 4 rows, 1 states, 3 free, vbios 92.00.6d.00.0a
@@ -738,10 +746,13 @@ being usable until somebody intervenes.
   while that engine was writing weights into the framebuffer and NVML still reported no client on
   either card. That asymmetry is the argument for a veto rather than a vote: the counters answer at
   the moments where answering wrong would cost the most, and nowhere else.
-- **A failed transition backs off.** Waits double up to 5 s and reset as soon as the card is seen
-  working; the handshake registers are printed with the reason. A card is not polled by a timer
-  that is retrying something the hardware refused: the one loop that does retry, the release
-  below, asks six times and then stops.
+- **A failed transition backs off in both directions.** Waits double up to 5 s and reset when the
+  card is seen working. The PLL and refresh state are read before `fb_stop()`, so a card whose clock
+  cannot be named is refused without its framebuffer being touched. After a failure the clock is
+  read back: busy ends the wake, idle keeps the card marked for another attempt, and an unreadable
+  clock keeps the saved profile and retries after the backoff. A wake failure has its own backoff,
+  separate from the pause a successful release arms. The one loop that retries a release, rather
+  than a transition, asks six times and then stops.
 - **A card that will not stay down stops being asked.** Being woken by the counters is the correct
   answer; being woken before the card has stayed down as long as the quiet period that put it there
   means the card was never idle, and asking it again a second later buys the register sequence and
