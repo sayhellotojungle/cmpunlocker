@@ -48,9 +48,9 @@ SCRIPT = "\n".join([
 
 
 def classify(status, targets):
-    r = subprocess.run(["bash", "-c", SCRIPT, "hammer", str(HAMMER), status,
+    r = subprocess.run([repo.bash(), "-c", SCRIPT, "hammer", str(HAMMER), status,
                         " ".join(str(t) for t in targets)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, errors="replace")
     assert r.returncode == 0, r.stderr
     verdicts = {}
     for line in r.stdout.splitlines():
@@ -80,8 +80,9 @@ def test_the_event_bits_are_the_write_one_to_clear_pair():
     """
     verdicts = classify("F103", [4])          # event bits and DL_Active set, Gen3
     assert verdicts[4] is False, "bits 13/14/15 must not be mistaken for a speed"
-    r = subprocess.run(["bash", "-c", 'source "$1"; echo $LINKSTA_EVENT_MASK',
-                        "hammer", str(HAMMER)], capture_output=True, text=True)
+    r = subprocess.run([repo.bash(), "-c", 'source "$1"; echo $LINKSTA_EVENT_MASK',
+                        "hammer", str(HAMMER)], capture_output=True, text=True,
+                       errors="replace")
     assert r.stdout.strip() == "0x6000", r.stdout
 
 
@@ -97,7 +98,7 @@ def test_the_helper_is_a_tool_and_not_a_boot_step():
     """
     assert not (repo.ROOT / "systemd" / "gen2.service").exists()
     assert not (repo.ROOT / "tools" / "service.sh").exists()
-    install = (repo.ROOT / "install.sh").read_text()
+    install = (repo.ROOT / "install.sh").read_text(encoding="utf-8")
     disarm = re.search(r"for legacy_unit in ([^;]+);", install)
     assert disarm and "gen2.service" in disarm.group(1), \
         "install.sh must disarm the unit older installs left enabled"
@@ -115,7 +116,7 @@ def test_the_helper_is_a_tool_and_not_a_boot_step():
         "install.sh must remove the unit wherever systemd searches for it"
     # The same list on the way out, parsed the same way: an uninstall that leaves a timer
     # behind leaves something that writes the link.
-    remove = (repo.ROOT / "remove.sh").read_text()
+    remove = (repo.ROOT / "remove.sh").read_text(encoding="utf-8")
     removed = re.search(r"for legacy_unit in ([^;]+);", remove)
     assert removed and removed.group(1).split() == disarm.group(1).split(), \
         "install.sh and remove.sh must disarm the same legacy units"
@@ -131,7 +132,7 @@ def test_verify_owns_the_link_floor():
     deleted unit; delegating to a script that no longer exists would silently skip the
     check, and demanding exactly Gen2 would report the driver's own Gen4 as a fault.
     """
-    verify = (repo.ROOT / "verify.sh").read_text()
+    verify = (repo.ROOT / "verify.sh").read_text(encoding="utf-8")
     assert "generation >= 2" in verify, "Gen2 is the floor"
     assert "GEN${generation} OK" in verify, "whatever was negotiated above it is reported"
     # Above the floor, the card's own ceiling is worth reporting rather than hiding,
@@ -156,7 +157,7 @@ def test_verify_names_the_other_writers_of_the_link():
     one two-bit field per generation: a value written as though the key were a mask closes a
     generation, and nothing in the driver notices.
     """
-    verify = (repo.ROOT / "verify.sh").read_text()
+    verify = (repo.ROOT / "verify.sh").read_text(encoding="utf-8")
     assert "Checking who else writes the link" in verify
     assert "gen2-hammer.timer" in verify, "the armed hammer is one of the stale units"
     assert "/usr/lib/systemd/system" in verify, "a unit file can live in any of three places"

@@ -1,0 +1,16 @@
+# /etc/systemd/system/cmp-hbm-watch.timer -- written by tools/hbm-pm-setup.sh
+#
+# One minute.  The governor changes its mind in seconds and a halt is permanent, so
+# nothing is gained by looking harder; what is wanted is that the minute a card was
+# lost is in the same file as the minutes before and after it, which is what makes a
+# halt readable afterwards as the transition it followed rather than as a surprise.
+[Unit]
+Description=cmpunlocker: one look a minute at cmp_hbm_pm
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

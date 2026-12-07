@@ -144,10 +144,10 @@ DWORD 键的 `data` 就是值本身，`nameOffset` 指向表尾 blob 里的 NUL 
 所以在第二次 `osPackageRegistry()` 之后按名字把 `RMForceStaticBar1` 改成 `2` 即可，
 只影响被烧卡（判据是 LMR 的额外 FBP 位 + 当前 stage 为 80 GiB），05/06 完全不受影响。
 
-**踩过的坑**：`_kgspPrepareRegistry` 由 `kgspInitRm_IMPL` 调用，位置早于
+**已知陷阱**：`_kgspPrepareRegistry` 由 `kgspInitRm_IMPL` 调用，位置早于
 `_kgspBootGspRm`（几何写入点）。若钩子的门槛条件依赖 `bBurned` 这种"要到 boot 路径里
 才被填上"的缓存状态，第一次（也是唯一有用的一次）尝试就会被静默跳过 —— 表已经发出去了，
-再改第二次重试时卡已被 `0x3E` 打瘫。钩子必须自己调用一次幂等的 eval，并把原始
+第二次重试时卡已被 `0x3E` 置为不可用。钩子必须自己调用一次幂等的 eval，并把原始
 `CFG1/LMR` 一起打印出来。
 
 `RegistryDwordsPerDevice="pci=DDDD:BB:DD.F;..."` 也是可用的逐设备入口（`nvp->pRegistry`
@@ -156,19 +156,19 @@ DWORD 键的 `data` 就是值本身，`nameOffset` 指向表尾 blob 里的 NUL 
 ## `bBurned` 的判据本身有竞态（2026-11-21 观测）
 
 `_kgspCmpDynGeomEval()` 只在 `bBurned == 0` 时抓一次快照，而它读的是 `CFG1`/`LMR` ——
-这两个恰恰是**我们自己会写**的活寄存器，`_kgspCmpDynIsBurned()` 的判据又只是"当前 LMR
+这两个恰好是**本驱动自己会写**的活寄存器，`_kgspCmpDynIsBurned()` 的判据又只是"当前 LMR
 的 FBP 数是否大于 8"。于是这个位取决于钩子落在几何写之前还是之后，而不是取决于熔丝：
 
 | 快照时机 | 读到的 LMR | 判定 |
 | --- | --- | --- |
 | 几何写之前 | 熔丝原值（05/06 出厂即 `0x00000288`，10 分区） | `burned=1`，描述的是卡 |
-| 80 GiB stage 写之后 | `0x00000288`（我们的宽几何，与熔丝值同号） | `burned=1`，结论对，但 `CMP-DYN FUSES` 打印的是我们写的值 |
-| 64 GiB stage 写之后 | `0x0000020b`（我们的合成 8 分区） | `burned=0`，一张确有富余分区的卡被认成无解 |
+| 80 GiB stage 写之后 | `0x00000288`（本驱动写入的宽几何，与熔丝值同号） | `burned=1`，结论对，但 `CMP-DYN FUSES` 打印的是本驱动写入的值 |
+| 64 GiB stage 写之后 | `0x0000020b`（本驱动合成的 8 分区） | `burned=0`，一张确有富余分区的卡被判定为没有可用分区 |
 
 实测：2026-11-21 一次不带 `CMPEnable80G=1` 的启动（stage=64g），同一批卡、同一份熔丝，
 GPU0 报 `burned=1`，GPU1 报 `LMR=0x0000020b burned=0` —— 差别只在两张卡各自第一次
-eval 的时机。那一次 stage 本来就是 64g，`burned` 没参与决策，症状只是 dmesg 把我们的
-几何当成熔丝内容报了出来；隐患在别处：
+eval 的时机。那一次 stage 本来就是 64g，`burned` 没参与决策，症状只是 dmesg 把本驱动的
+几何当作熔丝内容报告了出来；隐患在别处：
 
 - `_kgspCmpDynNoteFailure()` 在 `bBurned == 0` 时直接返回，也就是说 **booter 超时后的
   自动降级台阶是以这个可能出错的位为前提的**：被判成未烧写的卡没有退路，只有那一次
@@ -178,7 +178,7 @@ eval 的时机。那一次 stage 本来就是 64g，`burned` 没参与决策，�
   判错时该降的没降，退化为 GSP-RM 自己报的硬失败。
 
 要修得把判据与活寄存器解耦：从熔丝控制器的 `CMD_READ` 取真值（本文"只读采集"那节用的
-`ffprobe` 已经证明读得到 `0x00000288`，不依赖 BAR0 几何），或把快照钉在一个保证早于
+`ffprobe` 已经证明读得到 `0x00000288`，不依赖 BAR0 几何），或把快照固定在一个保证早于
 任何几何写的位置，并在日志里标明这个值究竟来自熔丝还是寄存器回读。
 
 ## 运行时开关（无需重编即可回退）
@@ -236,7 +236,7 @@ $ nvidia-smi --query-gpu=index,pci.bus_id,memory.total,memory.reserved,memory.fr
 - 108 SM / 6912 CUDA / 40 MiB L2 / 5120-bit 正是 A100 PCIe 80 GB 的那一组值，与 09 的
   原生 `LMR=0x00000288`（=10240 MiB，10 GB 版熔丝）、`CAP2=0x0180001e` 同源；05/06 原生
   `LMR=0x00000208`（=8192 MiB）是真正的 8 GB 版，社区结论就是软解天花板 74 SM / 64 GiB。
-  **SM 的差别来自熔丝而不是我们的驱动**：驱动只碰 CFG1/LMR、BAR1 与注册表打包表，从不碰
+  **SM 的差别来自熔丝而不是本驱动**：驱动只碰 CFG1/LMR、BAR1 与注册表打包表，从不碰
   GPC 掩码，两张纯软解卡停在 74 SM 就是现成的对照组。
 
 ### 全量显存完整性（把抽样升级成逐字节）
@@ -278,6 +278,6 @@ python3 -m ffcalc report cards/<uuid>.json
 - **驱动改不了被熔丝关掉的 FBP**。熔丝没清时任何 CFG1/LMR/fb_length 组合都只会崩。
 - **"某个值不能写"往往只是"写得太晚"**。同一个 `LMR=0x28b`，晚写让 booter 超时，
   提前写一次通过。凡是涉及 WPR/布局的寄存器，写点必须早于第一次 `populate`。
-- **软解锁的墙常在策略层**。64 GiB 不是硬件上限，也不是 MMU 里某个字段，而是我们自己
+- **软解锁的限制通常在策略层**。64 GiB 不是硬件上限，也不是 MMU 里某个字段，而是本驱动
   为了 P2P 打开的 `RMForceStaticBar1=1`；先找返回码的产生点，再决定改哪一侧。
 - **闭源 GSP 固件只能用数据面影响**：注册表打包表（以及 `RegistryDwords*`）是唯一杠杆。

@@ -14,11 +14,23 @@ import re
 
 import pytest
 
-from repo import ROOT
+from repo import ROOT, SKIP_DIRS
 
 SCAN_SUFFIXES = {".md", ".sh", ".py", ".yaml", ".yml", ".c", ".h", ".patch", ".conf",
                  ".txt", ".json", "Makefile"}
 SELF = "test_privacy.py"
+
+# A tree that has been built is not the corpus that ships. driver/.build holds an extracted
+# open-gpu-kernel-modules tree -- NVIDIA's copyright blocks, their maintainers' e-mail
+# addresses, and version numbers that read as addresses -- and building the companion
+# modules in place leaves a .mod.c shim beside the .c it came from, which .gitignore has
+# always expected. None of that is a claim this repository makes about itself, so none of
+# it is scanned; this is the same list tests/repo.py already skips, widened by the two
+# shapes a build is allowed to leave in a working tree. A scan that read a vendor tree
+# reported fifty leaks on the machine that had actually built, which is the machine on
+# which the scan would be believed.
+NOT_SHIPPED_DIRS = set(SKIP_DIRS) | {"logs"}
+GENERATED_BY_A_BUILD = re.compile(r"\.mod\.c$")
 
 # Loopback is what the README tells people to browse to; 0.0.0.0 is what the installer
 # greps out of `docker port`. Anything else in the private ranges has no business here.
@@ -53,6 +65,10 @@ PATTERNS = [
 def shipped_files():
     for path in sorted(ROOT.rglob("*")):
         if not path.is_file() or path.name == SELF:
+            continue
+        if NOT_SHIPPED_DIRS & set(path.relative_to(ROOT).parts):
+            continue
+        if GENERATED_BY_A_BUILD.search(path.name):
             continue
         if path.suffix not in SCAN_SUFFIXES and path.name not in SCAN_SUFFIXES:
             continue

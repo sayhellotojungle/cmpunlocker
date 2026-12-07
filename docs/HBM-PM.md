@@ -17,6 +17,13 @@ second whether anything is using each card. When the counters have seen nothing 
 *and* the keeper says the card is unclaimed, the module moves the memory PLL to a low
 coefficient, and moves it back the moment either of them says otherwise.
 
+The module registers the two CMP 170HX ids and `0x20b5`, the id a CMP carrying an A100 80GB
+PCIe VBIOS enumerates as; see [A card that presents itself as an A100](A100.md). Nothing here
+assumes a busy clock, because the busy coefficient is read off each card and a transition is
+refused when the idle target does not sit below it. Every watt, millisecond and event count on
+this page was measured on the two CMP 170HX cards of the bench machine, and none of it has been
+measured on the third id yet.
+
 The two are not redundant with each other, and neither is redundant with the card's own wattmeter.
 The counters were measured reporting nothing at all for seconds on a card serving requests at 178 W
 and 100 % utilisation, so they can stop a switch and cannot license one: silence from a counter is not
@@ -151,11 +158,13 @@ half of the decision is something a reader has to take on faith.
 
 ## The knobs
 
-All ten are runtime-writable under `/sys/module/cmp_hbm_pm/parameters/`, and writing any of
-them reschedules the poll immediately, so a measurement does not need a reload.
+Ten of the eleven are runtime-writable under `/sys/module/cmp_hbm_pm/parameters/`, and writing
+any of them reschedules the poll immediately, so a measurement does not need a reload. The
+eleventh decides which cards the module takes at all and is read at load.
 
 | Knob | Default | What it is |
 | --- | --- | --- |
+| `govern_a100` | `Y` | Whether a card answering to the A100 80GB PCIe id, `0x20b5`, is governed as well as the two CMP SKUs. Read at load: `options cmp_hbm_pm govern_a100=0` in `/etc/modprobe.d`, then reload the module. The premise is the same single performance level and single memory PLL, and the busy clock is read from the card either way; what has not been measured on that id is what the idle clock costs it, so this is the option that leaves it alone. See docs/A100.md. |
 | `enable` | `Y` | Governor at all. `N` restores every card and stops polling; it is the same switch as `--no-hbm-pm`, without a rebuild. |
 | `mode` | `0` | `0` auto. `1` pins the busy clock and `2` pins the idle clock: both stop the governor, and both exist so a wattmeter reading can be attributed to the card rather than to a policy. |
 | `poll_ms` | `20` | Milliseconds between activity samples. |

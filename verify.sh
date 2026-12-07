@@ -21,6 +21,12 @@ is_unlocked_memory() {
             # dynamic geometry exceeds the 40 GB profile table.
             (( mem_mib >= 35000 )) && return 0
             ;;
+        a100)
+            # The card declares its own 80 GB, so the number to check against is
+            # the one its firmware reports; what is unlocked on this card is the
+            # feature block, not the framebuffer.  docs/A100.md.
+            (( mem_mib >= 79000 )) && return 0
+            ;;
     esac
     return 1
 }
@@ -65,8 +71,8 @@ if [[ -r "${INVENTORY_FILE}" ]] && [[ -s "${INVENTORY_FILE}" ]]; then
     done < "${INVENTORY_FILE}"
 else
     info "No installed gpu_inventory; enumerating via lspci"
-    mapfile -t PCI_LINES < <(lspci -nn 2>/dev/null | grep -iE '10de:20c2|10de:2082' || true)
-    [[ ${#PCI_LINES[@]} -gt 0 ]] || die "No unlockable CMP 170HX GPU found (10de:20c2 / 10de:2082)"
+    mapfile -t PCI_LINES < <(lspci -nn 2>/dev/null | grep -iE '10de:20c2|10de:2082|10de:20b5' || true)
+    [[ ${#PCI_LINES[@]} -gt 0 ]] || die "No unlockable GPU found (10de:20c2 / 10de:2082 / 10de:20b5)"
     for PCI_LINE in "${PCI_LINES[@]}"; do
         PCI="$(echo "${PCI_LINE}" | awk '{print $1}')"
         PCI_FULL="$(normalize_bus_id "${PCI}")"
@@ -123,6 +129,12 @@ if [[ -n "${sec2_logs}" ]]; then
     printf '%s\n' "${sec2_logs}" | tail -n 8 | sed 's/^/  /'
 else
     warn "No SEC2_DEBUG lines in dmesg (logs may have rotated; unlock can still be OK if memory is unlocked)"
+    if printf '%s\n' "${GPU_PROFILES[*]:-}" | grep -qw a100; then
+        warn "For a card labelled a100 that caveat is the whole verdict. The card"
+        warn "reports 81920 MiB with or without this driver, so SEC2_DEBUG, and a"
+        warn "CMP-ECC line, which is printed only for a row that did not take effect,"
+        warn "are the only evidence that the feature block opened.  docs/A100.md."
+    fi
 fi
 
 dyn_logs="$(dmesg 2>/dev/null | grep -E 'CMP-DYN|CMP-BAR1' || true)"
@@ -211,11 +223,22 @@ echo ""
 step "Checking the negotiated PCIe link"
 link_failures=0
 link_misses=0
+# A card that presents itself as an A100 was trained by its own firmware, so a row below
+# Gen2 for that id is reported rather than failed.  The count keeps the summary
+# consistent with the rows that were deliberately not counted as failures.
+own_below=0
 printf '%-16s %-16s %-10s %-14s %-8s %s\n' \
        "GPU" "Upstream" "LnkSta" "Current speed" "Width" "Result"
 for sysdev in /sys/bus/pci/devices/*/device; do
     device="$(cat "${sysdev}" 2>/dev/null || true)"
-    [[ "${device}" == "0x20c2" || "${device}" == "0x2082" ]] || continue
+    [[ "${device}" == "0x20c2" || "${device}" == "0x2082" || "${device}" == "0x20b5" ]] || continue
+    # A card that presents itself as an A100 was trained by its own firmware, and
+    # this driver leaves its link alone (docs/A100.md), so its row is printed to be
+    # read and not to fail the run; a CMP SKU is this driver's to bring up.
+    own_link=0
+    if [[ "${device}" == "0x20b5" ]]; then
+        own_link=1
+    fi
     card="${sysdev%/device}"
     bdf="$(basename "${card}")"
     bridge="$(basename "$(dirname "$(readlink -f "${card}")")")"
@@ -248,13 +271,18 @@ for sysdev in /sys/bus/pci/devices/*/device; do
         # Capabilities 2, +30 is Link Control 2.
         cap2="$(setpci -s "${bdf}" CAP_EXP+2c.l 2>/dev/null || true)"
         if [[ "${cap2}" =~ ^[0-9a-fA-F]{8}$ ]] && (( 0x${cap2} & 0x10 )) &&
-           (( generation < 4 )); then
+           (( generation < 4 )) && (( own_link == 0 )); then
             result="GEN${generation} OK, Gen4 missed"
             link_misses=$((link_misses + 1))
         fi
     else
         result="below Gen2"
-        link_failures=$((link_failures + 1))
+        if (( own_link == 0 )); then
+            link_failures=$((link_failures + 1))
+        else
+            result="below Gen2, its own firmware"
+            own_below=$((own_below + 1))
+        fi
     fi
     printf '%-16s %-16s %-10s %-14s x%-7s %s\n' \
            "${bdf}" "${bridge}" "${shown}" "${speed}" "${width}" "${result}"
@@ -265,7 +293,12 @@ if (( link_failures > 0 )); then
     warn "says what to read before blaming the card (LnkSta at both ends, not nvidia-smi)."
     exit 1
 fi
-ok "Every CMP card is negotiated at Gen2 or better"
+ok "Every card this driver brings up is negotiated at Gen2 or better"
+if (( own_below > 0 )); then
+    warn "${own_below} card(s) whose link this driver does not train are below Gen2."
+    warn "Their own firmware selected that speed and this run does not change it"
+    warn "(docs/A100.md).  tools/hammer.sh with a BDF argument is the tool that does."
+fi
 if (( link_misses > 0 )); then
     warn "${link_misses} card(s) carry Gen4 in their fuses and run below it."
     warn "dmesg | grep 'CMP Gen' names the end that capped the link, and says whether"

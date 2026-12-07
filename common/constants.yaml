@@ -3,6 +3,10 @@ gpu:
   device_ids:
     "8gb": "0x20C2"
     "10gb": "0x2082"
+    # A CMP 170HX reflashed with an A100 80GB PCIe VBIOS, which enumerates as an
+    # A100 and is unlocked as one: no geometry, no link straps, no BAR resize.
+    # See docs/A100.md.
+    "a100": "0x20B5"
 
 profiles:
   "8gb":
@@ -21,6 +25,19 @@ profiles:
     fb_bytes: "0x0000000A00000000"
     label: "40GB"
     geometry_rewrite: true
+  # The A100 label asks for nothing of the framebuffer: the card declares its
+  # own ten partitions of eight GiB, so the words below describe what is read
+  # back rather than what is written, and geometry_rewrite is false for that
+  # reason.  The unlocks it asks for are the SKU locks: ECC, FP64, P2P, idle
+  # HBM power.
+  "a100":
+    stock_mib: 81920
+    unlocked_mib: 81920
+    cfg1: "0x02779000"
+    lmr: "0x0000028B"
+    fb_bytes: "0x0000001400000000"
+    label: "80GB (A100 firmware)"
+    geometry_rewrite: false
   "mixed":
     stock_mib: 8192
     unlocked_mib: 65536
@@ -47,6 +64,12 @@ optional_features:
       patches:
         - p2p/0020-mailbox-trap31.patch
         - p2p/0021-mailbox-trap31-plm.patch
+        # RM aligns the framebuffer's BAR1 window up to 512 MiB so that a 512 MiB-page
+        # dynamic mapping stays possible, which charges the 512 KiB of write mailboxes
+        # at 512 MiB.  On a board whose resizable-BAR table stops at 64 GiB that is the
+        # difference between a static window and none, so the mailbox set is aligned to
+        # 2 MiB, the page size the static mapping is built from anyway (docs/P2P.md).
+        - p2p/0022-mailbox-bar1-align-2m.patch
     # No "supports" list: every set applies to every release in driver/VERSION.  The
     # three sites that rejected on 615.x are dynfb hooks now (dynfb/hooks/p2p_*.c),
     # which are anchored on the line being changed instead of on whatever happened to
@@ -59,6 +82,15 @@ passthrough:
     wpr2_addr_hi:          { addr: "0x001FA828", value: "0x00000000" }
     bsi_secure_scratch_14: { addr: "0x001180F8", value: "0x00000000" }
 
+# Every register row in this block is verified at build time by
+# tools/read-constants.py: the file named by `patch:` or `source:` must exist, and the
+# address and value of every row must appear in it as one write, `{ addr, value }`.
+# Two keys relax that rule, and each records a property of the code rather than
+# suppressing a check.  `source:` on a row names a different file from the one the
+# block names, for a feature whose writes are split across patches.  `separate: true`
+# states that the address and the value are both present, but only as separate
+# `#define` symbols, so the pairing is made by macro name and no single line contains
+# both words.  A row using either key is checked less strictly and records why.
 unlocks:
   privilege_masks:
     patch: sec2-postbl-plm-ss-cfg.patch
@@ -88,10 +120,23 @@ unlocks:
   mailbox_p2p_trap:
     source: patches/p2p/0020-mailbox-trap31.patch
     registers:
-      trap31_plm:    { addr: "0x0012277c", value: "0xffffffff" }
+      # The mask is opened by the plmTable row added by 0021, where the address and the
+      # value form one write, so this row names that file.  The block above stays on
+      # 0020, the patch that arms the trap and reads the mask back.
+      trap31_plm:    { addr: "0x0012277c", value: "0xffffffff",
+                       source: patches/p2p/0021-mailbox-trap31-plm.patch }
       trap31_match:  { addr: "0x0012247c" }
       trap31_action: { addr: "0x0012267c" }
       nv_p2p_start:  { addr: "0x00139000" }
+
+  # The block that trap aims at has a privilege mask of its own, which the replay
+  # opens only on a card that presents itself as an A100.  The two CMP SKUs have been
+  # measured reaching the block through the trap alone, so this row is not requested
+  # for them; it is declared against the patch that carries it (docs/A100.md).
+  mailbox_p2p_block:
+    source: patches/p2p/0021-mailbox-trap31-plm.patch
+    registers:
+      p2p_blk_plm:   { addr: "0x0013affc", value: "0xffffffff" }
 
   compute_throughput:
     patch: sec2-postbl-plm-ss-cfg.patch
@@ -255,7 +300,11 @@ unlocks:
       link_cap2:           { addr: "0x000880a4" }
       link_control_2:      { addr: "0x000880a8" }
       link_control_status: { addr: "0x00088088" }
-      pl_link_rate:        { addr: "0x0008c1c0", value: "0x00240036" }
+      # Both words are in the patch, but as PCIE_GEN2_PL_LINK_RATE_ADDR and
+      # PCIE_GEN2_PL_LINK_RATE_VALUE, and the write names them rather than repeating
+      # them, so no line in the file carries the pair.
+      pl_link_rate:        { addr: "0x0008c1c0", value: "0x00240036",
+                             separate: true }
       fuse_override:       { addr: "0x0008872c" }
       priv_misc_1:         { addr: "0x0008841c" }
       vsec_device:         { addr: "0x0008860c" }
@@ -329,19 +378,44 @@ unlocks:
   dynamic:
     source: dynfb/cmp_dynamic.h
     registers:
-      fb_cfg1:     { addr: "0x009a0204", value: "0x02779000" }
-      fb_lmr_64g:  { addr: "0x00100ce0", value: "0x0000020b" }
-      fb_lmr_80g:  { addr: "0x00100ce0", value: "0x0000028b" }
+      # The policy header keeps the two addresses and the three values as separate
+      # #defines and pairs them by name at the write, so these three rows say so.
+      fb_cfg1:     { addr: "0x009a0204", value: "0x02779000", separate: true }
+      fb_lmr_64g:  { addr: "0x00100ce0", value: "0x0000020b", separate: true }
+      fb_lmr_80g:  { addr: "0x00100ce0", value: "0x0000028b", separate: true }
 
 
   ecc:
     patch: ecc-enable.patch
     registers:
+      # Both tables this patch carries write these nine words; the CMP table wraps them
+      # in the five permission rows its own bootstrap needs, the A100 table adds the two
+      # rows at the bottom.  The mask rows are not declared: an all-ones write is the
+      # same value whatever it lands on, so declaring it proves nothing about the write.
       feature_override_ecc:   { addr: "0x0082380c", value: "0x00999999" }
       feature_override_ecc_1: { addr: "0x00823810", value: "0x003ffebf" }
       feature_override_ecc_2: { addr: "0x0082382c", value: "0x0000000f" }
+      # The same word, written two ways.  The CMP table sets both enables; the A100
+      # table sets only the sideband one, because the master enable in that word is
+      # read-only on post-ECO GA100 and the recipe that was measured there asks for the
+      # sideband bit alone.
       ecc_control:          { addr: "0x009a0470", value: "0x00000041" }
+      ecc_control_sideband: { addr: "0x009a0470", value: "0x00000040" }
+      hbm_cfg0:             { addr: "0x009a1004", value: "0x00000200" }
+      dram_mode:            { addr: "0x009a033c", value: "0x00000003" }
+      ltc_cfg:              { addr: "0x009a0084", value: "0x00000001" }
       ltcg_dstcfg0:         { addr: "0x0017e318", value: "0x00000001" }
+      ltcg_dstcfg1:         { addr: "0x0017e21c", value: "0x00000001" }
+      # Two rows for the card that reaches this driver as an A100.  Post-ECO GA100
+      # (A01P and later) repurposes the SM_TTU feature field as the poison-disable
+      # signal, so ECC is not reportable there unless the poison override is selected
+      # and the inverted disable bit under it is cleared; the scrubber that brings a
+      # newly enabled layout to a known state sits behind a mask of its own.  The CMP
+      # SKUs have been measured with ECC enabled without either write, so the patch
+      # keeps them out of the CMP table, and they are declared here because the patch
+      # does write them.
+      poison_control:       { addr: "0x00823808", value: "0x02000000" }
+      niso_scrub_plm:       { addr: "0x00100b10", value: "0xffffffff" }
 
   ecc-fbpa-static:
     patch: ecc-fbpa-static.patch

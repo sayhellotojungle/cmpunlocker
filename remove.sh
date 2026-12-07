@@ -111,7 +111,7 @@ udevadm control --reload-rules 2>/dev/null || true
 if grep -q '^cmp_no_bus_reset ' /proc/modules; then
     rmmod cmp_no_bus_reset 2>/dev/null || true
 fi
-mapfile -t cmp_bdfs < <(lspci -Dn 2>/dev/null | awk '/10de:20c2|10de:2082/{print $1}')
+mapfile -t cmp_bdfs < <(lspci -Dn 2>/dev/null | awk '/10de:20c2|10de:2082|10de:20b5/{print $1}')
 for bdf in "${cmp_bdfs[@]}"; do
     printf 'default' > "/sys/bus/pci/devices/${bdf}/reset_method" 2>/dev/null || true
 done

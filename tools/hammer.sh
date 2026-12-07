@@ -3,7 +3,9 @@ set -uo pipefail
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# Manual PCIe link retrain for CMP 170HX / A16 (10de:20c2, 10de:2082).
+# Manual PCIe link retrain for CMP 170HX / A16 (10de:20c2, 10de:2082) and for a
+# CMP carrying an A100 VBIOS (10de:20b5), whose link its own firmware normally
+# trains; see docs/A100.md.
 #
 # This helper is run manually and is not installed as a boot-time unit. The
 # Gen1 -> Gen2 step is performed by the driver: nv_cmp170hx_retrain_gen2() runs from
@@ -105,7 +107,8 @@ is_supported_gpu() {
     vendor="$(<"/sys/bus/pci/devices/${bdf}/vendor")"
     device="$(<"/sys/bus/pci/devices/${bdf}/device")"
     [[ "${vendor,,}" == "0x${VENDOR_ID}" ]] || return 1
-    [[ "${device,,}" == "0x20c2" || "${device,,}" == "0x2082" ]]
+    [[ "${device,,}" == "0x20c2" || "${device,,}" == "0x2082" ||
+       "${device,,}" == "0x20b5" ]]
 }
 
 upstream_bridge() {
@@ -258,6 +261,12 @@ main() {
     : > "${LOG_FILE}"
     log "retrain pass started (attempts=${MAX_ITERATIONS}, interval=${RETRAIN_INTERVAL}s, mode=${TARGET_OVERRIDE}, policy=${POLICY_FILE})"
 
+    # The third id is deliberately absent from the default sweep.  target_for() falls
+    # back to Gen2 for any card the driver assigned no policy to, and the driver
+    # assigns no policy to a card whose link its own firmware trained, so a run with
+    # no arguments would request that such a card reduce itself to Gen2.  Given a BDF
+    # on the command line it is still accepted: is_supported_gpu() takes all three ids
+    # and CMP170HX_GEN2_TARGET selects the speed.
     mapfile -t gpus < <(
         for id in 20c2 2082; do
             lspci -D -d "${VENDOR_ID}:${id}" 2>/dev/null | awk '{print $1}'

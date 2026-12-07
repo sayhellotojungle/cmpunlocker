@@ -32,6 +32,7 @@ for arg in "$@"; do
     case "${arg}" in
         --profile=8gb|--profile=8GB) PROFILE_OVERRIDE="8gb" ;;
         --profile=10gb|--profile=10GB) PROFILE_OVERRIDE="10gb" ;;
+        --profile=a100|--profile=A100) PROFILE_OVERRIDE="a100" ;;
         # A bare --p2p names the feature and leaves the route to the default, and the
         # default is the mailbox: BAR1 P2P needs a BAR1 as large as the framebuffer,
         # which a card on the wide layout cannot be given (docs/P2P.md).  The BAR1
@@ -56,7 +57,7 @@ for arg in "$@"; do
         --no-passthrough) CONFIGURE_PASSTHROUGH=0 ;;
         -h|--help)
             cat <<'EOF'
-Usage: sudo ./install.sh [--profile=8gb|10gb] [--no-80g] [--no-gen4] [--no-hbm-pm]
+Usage: sudo ./install.sh [--profile=8gb|10gb|a100] [--no-80g] [--no-gen4] [--no-hbm-pm]
                          [--no-iommu] [--no-passthrough] [--p2p=bar1|mailbox|off]
 
 Everything the unlock does to a card is on by default and decided per card from the
@@ -66,6 +67,13 @@ is the one feature that also needs host setup and a real transfer test to mean a
 
   --profile=8gb   Force 8GB metadata label (geometry is still chosen per PCI ID)
   --profile=10gb  Force 10GB metadata label (geometry is still chosen per PCI ID)
+  --profile=a100  Force the A100 metadata label, for a CMP 170HX reflashed with an
+                  A100 80GB PCIe VBIOS (10de:20b5). Such a card declares its own
+                  80 GiB, so this profile writes no geometry: what it unlocks is the
+                  SKU block — ECC, FP64 and full-rate SMs, P2P, idle HBM power — and
+                  the link and BARs are left as its own firmware configured them. A
+                  genuine A100 80GB PCIe reports the same id and is treated the same
+                  way. See docs/A100.md.
   --no-80g        Keep hardware-unlocked cards on the 64 GiB layout. On by default:
                   a card whose framebuffer fuses were burned reports the hidden FBP
                   pair before the driver writes anything and is sized from its own
@@ -122,8 +130,11 @@ on the next reboot.
 Without --profile, each unlockable GPU is classified by PCI device ID:
   10de:20c2 → 8gb / 64GB unlock, 80GB on a card whose framebuffer fuses were burned
   10de:2082 → 10gb / 40GB unlock
+  10de:20b5 → a100 / the card already declares 80GB; ECC, FP64, P2P and idle HBM
+              power are unlocked, geometry, link speed and BAR sizes are not touched
 
-Multi-GPU and mixed 8GB+10GB systems are supported in one install.
+Multi-GPU and mixed 8GB+10GB systems are supported in one install, as is an A100
+labelled card alongside either CMP SKU.
 EOF
             exit 0
             ;;
@@ -160,9 +171,9 @@ step "Verifying root privileges"
 [[ "${EUID}" -eq 0 ]] || die "Run as root: sudo ./install.sh"
 ok "Running as root"
 
-step "Detecting CMP 170HX GPU(s)"
-mapfile -t PCI_LINES < <(lspci -nn 2>/dev/null | grep -iE '10de:20b0|10de:20c2|10de:2082' || true)
-[[ ${#PCI_LINES[@]} -gt 0 ]] || die "No CMP 170HX GPU found (10de:20b0 / 10de:20c2 / 10de:2082)"
+step "Detecting CMP 170HX and A100-labelled GPU(s)"
+mapfile -t PCI_LINES < <(lspci -nn 2>/dev/null | grep -iE '10de:20b0|10de:20b5|10de:20c2|10de:2082' || true)
+[[ ${#PCI_LINES[@]} -gt 0 ]] || die "No supported GPU found (10de:20c2 / 10de:2082 / 10de:20b5)"
 
 SMI_MEM_CACHE=""
 if command -v nvidia-smi &>/dev/null; then
@@ -176,6 +187,7 @@ GPU_EXPECTED=()
 GPU_CURRENT=()
 COUNT_8GB=0
 COUNT_10GB=0
+COUNT_A100=0
 COUNT_UNSUPPORTED=0
 
 for PCI_LINE in "${PCI_LINES[@]}"; do
@@ -199,29 +211,41 @@ for PCI_LINE in "${PCI_LINES[@]}"; do
     GPU_EXPECTED+=("${EXP}")
     GPU_CURRENT+=("${CUR_MEM}")
 
-    if [[ "${PROF}" == "8gb" ]]; then
-        COUNT_8GB=$((COUNT_8GB + 1))
-    else
-        COUNT_10GB=$((COUNT_10GB + 1))
-    fi
+    case "${PROF}" in
+        8gb)  COUNT_8GB=$((COUNT_8GB + 1)) ;;
+        10gb) COUNT_10GB=$((COUNT_10GB + 1)) ;;
+        a100) COUNT_A100=$((COUNT_A100 + 1)) ;;
+    esac
 
-    if [[ "${CUR_MEM}" != "?" ]]; then
+    # The two CMP SKUs are resized by this install, so their current size is a
+    # statement about the install.  A card presenting itself as an A100 reports the
+    # size its own firmware publishes whether or not this driver is loaded, so its
+    # line records what the card declares and names the evidence of the unlock.
+    if [[ "${PROF}" == "a100" ]]; then
+        ok "GPU ${PCI_FULL} (10de:${DEVID}) → ${PROF} (card declares ${CUR_MEM} MiB; the SEC2_DEBUG lines in dmesg are the evidence of the unlock)"
+    elif [[ "${CUR_MEM}" != "?" ]]; then
         ok "GPU ${PCI_FULL} (10de:${DEVID}) → ${PROF} (current ${CUR_MEM} MiB, expect ~${EXP} MiB unlocked)"
     else
         ok "GPU ${PCI_FULL} (10de:${DEVID}) → ${PROF} (expect ~${EXP} MiB unlocked)"
     fi
 done
 
-[[ ${#GPU_BDFS[@]} -gt 0 ]] || die "No unlockable CMP 170HX GPUs found (need 10de:20c2 and/or 10de:2082)"
+[[ ${#GPU_BDFS[@]} -gt 0 ]] || die "No unlockable GPUs found (need 10de:20c2, 10de:2082 or 10de:20b5)"
 if (( COUNT_UNSUPPORTED > 0 )); then
-    info "Inventory: ${#GPU_BDFS[@]} unlockable (${COUNT_8GB}× 8gb, ${COUNT_10GB}× 10gb), ${COUNT_UNSUPPORTED} unsupported"
+    info "Inventory: ${#GPU_BDFS[@]} unlockable (${COUNT_8GB}× 8gb, ${COUNT_10GB}× 10gb, ${COUNT_A100}× a100), ${COUNT_UNSUPPORTED} unsupported"
 else
-    info "Inventory: ${#GPU_BDFS[@]} unlockable (${COUNT_8GB}× 8gb, ${COUNT_10GB}× 10gb)"
+    info "Inventory: ${#GPU_BDFS[@]} unlockable (${COUNT_8GB}× 8gb, ${COUNT_10GB}× 10gb, ${COUNT_A100}× a100)"
 fi
 
 step "Selecting card memory profile"
 CARD_PROFILE=""
-if (( COUNT_8GB > 0 && COUNT_10GB > 0 )); then
+KINDS=0
+for count in "${COUNT_8GB}" "${COUNT_10GB}" "${COUNT_A100}"; do
+    if (( count > 0 )); then
+        KINDS=$((KINDS + 1))
+    fi
+done
+if (( KINDS > 1 )); then
     CARD_PROFILE="mixed"
     ok "Mixed variants detected → profile mixed (runtime geometry by PCI ID)"
     if [[ -n "${PROFILE_OVERRIDE}" ]]; then
@@ -231,6 +255,8 @@ elif (( COUNT_8GB > 0 )); then
     CARD_PROFILE="8gb"
 elif (( COUNT_10GB > 0 )); then
     CARD_PROFILE="10gb"
+elif (( COUNT_A100 > 0 )); then
+    CARD_PROFILE="a100"
 else
     die "Internal error: no unlockable profiles counted"
 fi
@@ -252,7 +278,12 @@ case "${CARD_PROFILE}" in
         info "Unlock geometry: 40GB per card (CFG1=0x02669000 LMR=0x0000028A)"
         ;;
     mixed)
-        info "Unlock geometry: 64GB for 20c2 / 40GB for 2082"
+        info "Unlock geometry: 64GB for 20c2 / 40GB for 2082 / 80GB as declared for 20b5"
+        ;;
+    a100)
+        info "Unlock geometry: none written; the card declares its own 80GB (10 partitions of 8GB)"
+        info "Unlock scope on an A100-labelled card: ECC, FP64 and full-rate SMs, P2P, idle HBM power"
+        info "Not modified: link speed, BAR sizes and the framebuffer layout provided by the card's own firmware"
         ;;
     *)
         die "Internal error: bad profile ${CARD_PROFILE}"
@@ -335,8 +366,8 @@ if [[ "${P2P_MODE}" == "bar1" ]]; then
     warn "Check BAR1 on every GPU and run the transfer test in docs/P2P.md."
 elif [[ "${P2P_MODE}" == "mailbox" ]]; then
     info "Enabling GPU-to-GPU mailbox P2P (no large BAR1 needed)"
-    warn "This route lives or dies on one fused register: watch for the CMP-P2P"
-    warn "lines in dmesg, and check copied bytes, not just cuMemcpyPeer's return."
+    warn "This route depends on one fused register: check for the CMP-P2P"
+    warn "lines in dmesg, and verify copied bytes rather than only cuMemcpyPeer's return."
     warn "tools/p2p-content-check.py is what catches a mailbox that was never armed."
 else
     info "P2P overrides disabled (use --p2p for the mailbox route or --p2p=bar1)"
@@ -612,7 +643,7 @@ fi
 step "Done"
 banner
 echo "cmpunlocker install finished!"
-echo "Profile: ${CARD_PROFILE}  |  ${#GPU_BDFS[@]} GPU(s): ${COUNT_8GB}× 8gb, ${COUNT_10GB}× 10gb"
+echo "Profile: ${CARD_PROFILE}  |  ${#GPU_BDFS[@]} GPU(s): ${COUNT_8GB}× 8gb, ${COUNT_10GB}× 10gb, ${COUNT_A100}× a100"
 echo "Passthrough: ${PASSTHROUGH_STATUS}"
 if [[ "${P2P_MODE}" == "off" ]]; then
     echo "P2P: disabled"

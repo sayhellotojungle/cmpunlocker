@@ -37,7 +37,7 @@ P2P，随后冷启动。
 
 P2P 是唯一还需要显式打开的部分，其余按卡的决定都是默认开的：宽（80 GiB）布局与按熔丝
 取 PCIe 代际，两者都只在卡自己的熔丝允许时才生效，没动过的卡不受影响。要退回就用
-`--no-80g`（硬破解卡留在 64 GiB 布局）和 `--no-gen4`（所有卡钉在 Gen2），旧的环境变量
+`--no-80g`（硬破解卡留在 64 GiB 布局）和 `--no-gen4`（所有卡限制在 Gen2），旧的环境变量
 写法 `CMPUNLOCKER_EXPERIMENTAL_80G=0`、`CMPUNLOCKER_EXPERIMENTAL_GEN4=0` 同样有效。
 
 ## 两种写法的分工
@@ -63,17 +63,17 @@ P2P 是唯一还需要显式打开的部分，其余按卡的决定都是默认�
 | GSP 的 P2P 读写能力覆盖 | 将 `cmpUnlockForceP2PCaps()` 的逻辑转成 `0.4` 原生补丁，保留两个 CMP 设备 ID 的判断。 |
 | BAR1 P2P 完整路径 | 迁入 HAL 选择、映射创建/删除、BAR1 总线地址传递、PTE/物理地址改写、UVM 和 IOVAS 相关改动。 |
 | mailbox 预注册修正 | BAR1 模式下跳过 mailbox peer 预注册，避免已有 peer mask 阻断 BAR1。 |
-| mailbox P2P 路线 | 新增 `0020-mailbox-trap31.patch`（在两个 peer 邮箱建立调用前后武装/恢复 PRI 译码陷阱 31，覆盖 `NV_P2P` 块，仅 CMP 设备 ID）与 `0021-mailbox-trap31-plm.patch`（把该陷阱的权限掩码 `0x0012277c=0xffffffff` 加进我们自己的 `sec2-postbl-plm-ss-cfg.patch` 的 `plmTable`，12 行变 13 行，并按 `CMPEnableP2PMailbox` 跳过），加 `hooks/p2p_caps_mailbox.c`。寄存器值来自 fork 的实测（commit `14b38f72dbe0ee03dfd9377880a0c83302f703d3`，陷阱思路出自 asm64-hooligan），无任何已发布头文件依据。 |
+| mailbox P2P 路线 | 新增 `0020-mailbox-trap31.patch`（在两个 peer 邮箱建立调用前后武装/恢复 PRI 译码陷阱 31，覆盖 `NV_P2P` 块，仅本驱动解锁的三个设备 ID）与 `0021-mailbox-trap31-plm.patch`（把该陷阱的权限掩码 `0x0012277c=0xffffffff` 加进 `sec2-postbl-plm-ss-cfg.patch` 的 `plmTable`，12 行变 13 行，在携带 A100 固件时再多一行 `0x0013affc`，并按 `CMPEnableP2PMailbox` 跳过），加 `hooks/p2p_caps_mailbox.c`。mailbox 另带 `0022-mailbox-bar1-align-2m.patch`：静态映射的帧缓冲窗口在 mailbox 之上按 2 MiB 对齐，而不是 RM 默认为了保留 512 MiB 大页映射而要求的 512 MiB——64 GiB 的 BAR1 无法容纳 512 MiB 的对齐填充（`docs/P2P.md`）。寄存器值来自 fork 的实测（commit `14b38f72dbe0ee03dfd9377880a0c83302f703d3`，陷阱思路出自 asm64-hooligan），无任何已发布头文件依据。 |
 | 不支持就报不支持 | mailbox 的 caps 钩子先读 `0x0012277c`：不是全 1 就不改 GSP 的判定，让该 peer 对显示 not supported。这条守卫的来源是 fork 无守卫版本在 g250 上的实测：32 MiB 拷贝返回成功而只有头 128 KiB 是对的。 |
 | 主机读能力修正 | 迁入 CMP 读能力覆盖，并去掉原补丁对已禁用 `0014` 调试补丁的上下文依赖。 |
 | BAR1 resize | 保留 `0.4` 已有的等效实现，不重复应用同一功能的补丁。 |
 | 安装配置 | 将 `RmForceEnableGen2=1` 与所选路线的键写入同一条 `NVreg_RegistryDwords`，在生成 initramfs 前完成：bar1 加 `RMForceStaticBar1=1;RMPcieP2PType=1`，mailbox 只加 `CMPEnableP2PMailbox=1`。 |
-| 按卡动态解锁 | `driver/dynfb/`：`cmp_dynamic.h` 是策略本体，`apply.py` 在打完补丁后按**锚点**把钩子植入驱动（不用上下文窗口；锚点大多是我们自己补丁里的代码，因此与驱动版本无关）。判据是卡自己的 `LMR` 分区数与 `CFG1` 分区大小，只有 `0x20C2` 且分区数超过 8 的卡吃 80GiB（PCIe 能力不作判据）；**默认开启**，`--no-80g`（或 `CMPUNLOCKER_EXPERIMENTAL_80G=0`）把这条路径整个编译掉并去掉 registry 键；只有 booter 超时才逐级退回并写入 registry。无条件 Gen2 初始化保留；Gen4 走 Gen3→E1→Gen4（`dynfb/hooks/nv_gen4.c`），目标代际读每张卡自己的 `LNKCAP2` 熔丝，软解卡自动留在 Gen2；没到目标时按 `LnkSta` 实际训练到的代际收口（桥只到 Gen3 就留在 Gen3），连 Gen3 都没站住才调 Gen2 重训收回；**默认开启**，`--no-gen4`（或 `CMPUNLOCKER_EXPERIMENTAL_GEN4=0`）把每张卡钉在 Gen2。每个决定打印 `CMP-DYN` 内核日志，详见 `BOOT-RECOVERY.zh-CN.md`。 |
+| 按卡动态解锁 | `driver/dynfb/`：`cmp_dynamic.h` 是策略本体，`apply.py` 在打完补丁后按**锚点**把钩子植入驱动（不用上下文窗口；锚点大多是本项目补丁中的代码，因此与驱动版本无关）。判据是卡自己的 `LMR` 分区数与 `CFG1` 分区大小，只有 `0x20C2` 且分区数超过 8 的卡使用 80GiB（PCIe 能力不作判据）；**默认开启**，`--no-80g`（或 `CMPUNLOCKER_EXPERIMENTAL_80G=0`）把这条路径整个编译掉并去掉 registry 键；只有 booter 超时才逐级退回并写入 registry。无条件 Gen2 初始化保留；Gen4 走 Gen3→E1→Gen4（`dynfb/hooks/nv_gen4.c`），目标代际读每张卡自己的 `LNKCAP2` 熔丝，软解卡自动留在 Gen2；没到目标时按 `LnkSta` 实际训练到的代际收口（桥只到 Gen3 就留在 Gen3），连 Gen3 都未稳定时才调用 Gen2 重训收回；**默认开启**，`--no-gen4`（或 `CMPUNLOCKER_EXPERIMENTAL_GEN4=0`）把每张卡限制在 Gen2。每个决定打印 `CMP-DYN` 内核日志，详见 `BOOT-RECOVERY.zh-CN.md`。 |
 | 关闭与重建 | 所选路线名进入缓存标记；在 `off`/`bar1`/`mailbox` 之间切换会重新解压驱动源码。关闭时同时清除配置中该路线的 P2P 参数。 |
 | 验证 | 记录 `p2p_enabled`（值为路线名），增加能力矩阵提示、真实 CUDA 读写校验程序、逐字节内容校验程序 `tools/p2p-content-check.py` 和离线回归测试。 |
 
-五个 P2P 驱动补丁位于 `driver/patches/p2p/`（bar1 用 `0011/0013/0015`，mailbox 用
-`0020/0021`，两个清单不相交），另外四处改动改由 `dynfb/apply.py`
+六个 P2P 驱动补丁位于 `driver/patches/p2p/`（bar1 用 `0011/0013/0015`，mailbox 用
+`0020/0021/0022`，两个清单不相交），另外四处改动改由 `dynfb/apply.py`
 按锚点植入（`hooks/p2p_caps.c`、`hooks/p2p_caps_mailbox.c`、
 `hooks/p2p_resizable_bar.c`、`hooks/p2p_bar1dma.c`）。两个 caps 钩子共用
 `gpu.c` 里同一个锚点，因此 `apply.py` 对“两个钩子要同一处”直接判失败；
@@ -109,7 +109,7 @@ python3 tools/p2p-content-check.py 0 1
 并报出错字节数与第一个错字节的偏移——窗口停在原位这种故障只在邮箱窗口尺寸上露头，
 而返回码全是成功。只用 `libcuda`，不需要 CUDA toolkit 也不需要 `cuda-python`。
 
-## 本次验证与限制
+## 验证与限制
 
 - Shell、Python 和 P2P 补丁的语法检查通过（`tests/test_lint.py`：shellcheck 等）。
 - 离线回归测试覆盖参数传递、默认关闭、混合显存配置、路线名和补丁变化引起的缓存失效、
@@ -119,8 +119,8 @@ python3 tools/p2p-content-check.py 0 1
   另断言两条路线的补丁清单不相交、mailbox 构建里不出现 BAR1 路线的 HAL 改指向与
   peer mask 清理（`0013` 会清空 mailbox 需要的那个 mask）。
 - P2P 补丁集在 `driver/VERSION` 的每个版本上都实测过：bar1 的三个补丁加它的钩子、
-  mailbox 的两个补丁加它的钩子，六个版本全部干净应用（`tests/test_patches.py` 逐个版本
-  解包验证，`--fuzz=0`）。补丁集不含版本白名单。
+  mailbox 的三个补丁加它的钩子，六个版本全部干净应用（逐个版本解包验证，
+  `--fuzz=0`）。补丁集不含版本白名单。
   原先在 615.x 上被 reject 的三处 hunk，需要修改的行本身未变化，变化的是相邻行：
   `patch(1)` 要求两侧各三行连续上下文，无法表达位置固定而邻行可变的插入点，因此这三处
   改为锚点植入。若某个发布版本移走其中一处，构建失败并指明钩子名称，而不是由版本清单

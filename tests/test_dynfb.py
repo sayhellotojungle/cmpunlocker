@@ -60,6 +60,35 @@ class DynfbFiles(unittest.TestCase):
         self.assertIn("_kgspCmpDynGeomEval(OBJGPU *pGpu)", text)
         self.assertNotIn("GeomEval(pGpu, &", text)
 
+    def test_the_a100_bar1_ceiling_is_read_from_the_card(self):
+        """80 GiB of framebuffer is only short of a BAR1 if the card's own table says so.
+
+        The rule began as a constant: 64 GiB, the top of the resizable-BAR table a CMP
+        firmware loads.  A CMP carrying an A100 VBIOS loads a table whose top is 128 GiB
+        (measured on both cards of the bench: the bitmap at config 0xbbc reads 0x003ffc00
+        there and 0x001ffc00 on the CMP, and bit 21 is 128 GiB), and dropping the
+        forced-static policy on that card took back the one aperture BAR1 P2P can use.
+        So the ceiling is read off the card, and the constant only answers for a card
+        whose mirror does not.
+        """
+        text = read(DYNFB / "cmp_dynamic.h")
+        helper = text[text.index("_kgspCmpDynBar1MaxBytes(OBJGPU *pGpu)"):]
+        helper = helper[:helper.index("\n}\n")]
+        self.assertIn("0x0088000U", text)             # config space, mirrored behind BAR0
+        self.assertIn("CMP_DYN_XVE_CAP_REBAR", helper)
+        self.assertIn("(ctl & 0x7U)", helper)         # an entry is found by the BAR it names
+        self.assertIn("1ULL << (bit + CMP_DYN_XVE_SIZE_SHIFT)", helper)
+        self.assertEqual(helper.count("GPU_REG_WR32"), 0)   # a read; the table is read-only
+        self.assertNotIn("kbusGetPciBarSize", text)   # that one is answered by GSP-RM
+
+        branch = text[text.index("if (devId == CMP_DYN_A100_DEV_ID)"):]
+        branch = branch[:branch.index("else if")]
+        self.assertIn("_kgspCmpDynBar1MaxBytes(pGpu)", branch)
+        self.assertIn("fbBytes <= bar1Bytes", branch)
+        # The constant survives, but only as the answer for a card that gave none.
+        self.assertIn("(fromCard != 0U)", branch)
+        self.assertIn("64ULL << 30", branch)
+
     def test_every_hook_payload_is_balanced_on_its_own(self):
         """A payload that unbalances braces cannot compile inside any function."""
         listed = sorted(p for _, _, _, _, p in repo.dynfb().HOOKS)
@@ -298,7 +327,7 @@ class DynfbFiles(unittest.TestCase):
                 shutil.rmtree(tmp, ignore_errors=True)
 
     def test_build_script_wires_dynfb_in_before_the_profile_rewrite(self):
-        script = (repo.ROOT / "driver" / "build.sh").read_text()
+        script = (repo.ROOT / "driver" / "build.sh").read_text(encoding="utf-8")
         self.assertIn("dynfb/apply.py", script)
         self.assertLess(script.index("dynfb/apply.py"),
                         script.index("Applying memory profile"),

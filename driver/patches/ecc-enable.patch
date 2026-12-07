@@ -1,41 +1,385 @@
 --- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
 +++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
-@@ -5869,6 +5869,39 @@
+@@ -5869,6 +5869,383 @@
                        PCIE_LINK_SPEED_OF(statAfter));
          }
  
 +        {
-+            static const struct { NvU32 addr; NvU32 val; NvU32 isOr; } eccRcp[] = {
-+                { 0x001fa7ccU, 0xffffffffU, 0U },
-+                { 0x001fa7c8U, 0xffffffffU, 0U },
-+                { 0x001fa7c0U, 0xffffffffU, 0U },
-+                { 0x001fa7d0U, 0xffffffffU, 0U },
-+                { 0x00823800U, 0xffffffffU, 0U },
-+                { 0x0082380cU, 0x00999999U, 0U },
-+                { 0x00823810U, 0x003ffebfU, 0U },
-+                { 0x0082382cU, 0x0000000fU, 0U },
-+                { 0x009a0470U, 0x00000041U, 1U },
-+                { 0x009a1004U, 0x00000200U, 1U },
-+                { 0x009a033cU, 0x00000003U, 1U },
-+                { 0x009a0084U, 0x00000001U, 1U },
-+                { 0x0017e318U, 0x00000001U, 1U },
-+                { 0x0017e21cU, 0x00000001U, 1U },
++            // The masks are not the values: on a fuse-override register the bits the
++            // write does not own belong to whatever wrote it last, so only the subset
++            // that says the feature is on is compared, and the five masks at the top
++            // are not checked at all because an all-ones PLM reads back the same way
++            // whether it opened or the PRI refused the read.  The subsets are the ones
++            // a100-unlock-lite verifies against on a card that enumerates as 0x20B5.
++            static const struct { NvU32 addr; NvU32 val; NvU32 isOr; NvU32 chk; } eccCmp[] = {
++                { 0x001fa7ccU, 0xffffffffU, 0U, 0x00000000U },
++                { 0x001fa7c8U, 0xffffffffU, 0U, 0x00000000U },
++                { 0x001fa7c0U, 0xffffffffU, 0U, 0x00000000U },
++                { 0x001fa7d0U, 0xffffffffU, 0U, 0x00000000U },
++                { 0x00823800U, 0xffffffffU, 0U, 0x00000000U },
++                { 0x0082380cU, 0x00999999U, 0U, 0x00111111U },
++                { 0x00823810U, 0x003ffebfU, 0U, 0x00155415U },
++                { 0x0082382cU, 0x0000000fU, 0U, 0x00000005U },
++                { 0x009a0470U, 0x00000041U, 1U, 0x00000040U },
++                { 0x009a1004U, 0x00000200U, 1U, 0x00000200U },
++                { 0x009a033cU, 0x00000003U, 1U, 0x00000003U },
++                { 0x009a0084U, 0x00000001U, 1U, 0x00000001U },
++                { 0x0017e318U, 0x00000001U, 1U, 0x00000001U },
++                { 0x0017e21cU, 0x00000001U, 1U, 0x00000001U },
 +            };
-+            NvU32 eccI, eccV;
-+            for (eccI = 0; eccI < NV_ARRAY_ELEMENTS(eccRcp); eccI++)
++            // The A100 face is asked for the writes its own recipe lists, in that
++            // order, and for nothing else: the four permission rows at the top of
++            // the table above hand the host the WPR, VPR and MMU-lock apertures,
++            // and on this card those apertures are the firmware's own, so opening
++            // them and writing them from the host is what destroyed the state the
++            // GSP boot is validated against. The permissions the recipe does ask to
++            // be opened are opened by the launch that pulls WPR1 down, in
++            // _kgspSec2PostblTimingA100Privileged, and given back by its handover.
++            // The groups below are the launches the recipe makes, and each one stays whole
++            // because that is how the recipe groups them: the WPR range check the recipe
++            // cites belongs to its own payload, and the stock image this driver replays has
++            // not been observed to enforce it (the CMP rows go one per launch). The
++            // first five are the mode writes, the next five the layout and the poison,
++            // the last is the permission the scrubber is reached through, and what
++            // comes after them (the scrub, the handover) is in the switches of the
++            // same name up in sec2-postbl-plm-ss-cfg.patch.
++            static const struct { NvU32 addr; NvU32 val; NvU32 isOr; NvU32 clr; NvU32 chk; NvU32 group; } eccA100[] = {
++                { 0x0082380cU, 0x00999999U, 0U, 0x00000000U, 0x00111111U, SEC2_POSTBL_TIMING_ECC_FEAT },
++                { 0x00823810U, 0x003ffebfU, 0U, 0x00000000U, 0x00155415U, SEC2_POSTBL_TIMING_ECC_FEAT },
++                { 0x0082382cU, 0x0000000fU, 0U, 0x00000000U, 0x00000005U, SEC2_POSTBL_TIMING_ECC_FEAT },
++                { 0x009a0470U, 0x00000040U, 1U, 0x00000000U, 0x00000040U, SEC2_POSTBL_TIMING_ECC_FEAT },
++                { 0x009a1004U, 0x00000200U, 1U, 0x00000000U, 0x00000200U, SEC2_POSTBL_TIMING_ECC_FEAT },
++                { 0x009a033cU, 0x00000003U, 1U, 0x00000000U, 0x00000003U, SEC2_POSTBL_TIMING_ECC_LAYOUT },
++                { 0x009a0084U, 0x00000001U, 1U, 0x00000000U, 0x00000001U, SEC2_POSTBL_TIMING_ECC_LAYOUT },
++                { 0x0017e318U, 0x00000001U, 1U, 0x00000000U, 0x00000001U, SEC2_POSTBL_TIMING_ECC_LAYOUT },
++                { 0x0017e21cU, 0x00000001U, 1U, 0x00000000U, 0x00000001U, SEC2_POSTBL_TIMING_ECC_LAYOUT },
++                { 0x00823808U, 0x02000000U, 1U, 0x03000000U, 0x02000000U, SEC2_POSTBL_TIMING_ECC_LAYOUT },
++                { 0x00100b10U, 0xffffffffU, 0U, 0x00000000U, 0xffffffffU, SEC2_POSTBL_TIMING_ECC_NISO },
++            };
++
++            NvU32 eccI, eccJ, eccV, eccRead;
++            NV_STATUS eccStatus;
++            NvBool bCmp  = _kgspSec2PostblTimingIsCmpSku(pGpu);
++            NvBool bA100 = _kgspSec2PostblTimingA100BooterEnabled(pGpu);
++            NvBool bA100Ecc = _kgspSec2PostblTimingA100EccEnabled(pGpu);
++
++            if (bA100 && bA100Ecc)
 +            {
-+                GPU_REG_WR32(pGpu, 0x001fa824U, 0xffffffffU);
-+                GPU_REG_WR32(pGpu, 0x001fa828U, 0x00000000U);
-+                eccV = eccRcp[eccI].isOr ? (GPU_REG_RD32(pGpu, eccRcp[eccI].addr) | eccRcp[eccI].val) : eccRcp[eccI].val;
-+                (void) kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp, eccRcp[eccI].addr, eccV);
-+                (void) kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
-+                    memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                NvU32 groups = _kgspSec2PostblTimingA100EccGroups(pGpu);
++
++                // Counted on every arrival, including the ones the gates below turn
++                // away, because the number that matters is how many times this card
++                // has been through the GSP boot: RM retries the boot, this hook sits
++                // inside it, and an arrival after the first one comes after a GSP
++                // image was already written into a memory whose decoders were shut.
++                pKernelGsp->sec2PostblA100EccVisits++;
++
++                // Once per card, and never a second time to it: every write below
++                // changes what the memory controller thinks the layout is, so a
++                // second pass would be issued against the state the first left
++                // rather than the state the recipe was written against. The recipe's
++                // own rule is that an iteration after a failed pass starts from a
++                // power cycle, and this box has no power cycle to start from, so the
++                // rule becomes a card that is asked once.
++                if (pKernelGsp->bSec2PostblA100EccDone)
++                {
++                    NV_PRINTF(LEVEL_ERROR,
++                              "SEC2_DEBUG: A100 ECC: already asked of this card, it is not a "
++                              "thing to do twice in one boot\n");
++                }
++                // The recipe is written to be handed a card whose firmware has never
++                // run since the power came up, and the visit count is the only way
++                // this hook can tell that from where it stands: RM's own attempt
++                // counter says 1 on the first arrival and on the tenth, because it is
++                // not what gets bumped when the boot is retried around us.
++                else if (pKernelGsp->sec2PostblA100EccVisits > 1U)
++                {
++                    NV_PRINTF(LEVEL_ERROR,
++                              "SEC2_DEBUG: A100 ECC: the card's own GSP-RM already ran (%u visit(s)), "
++                              "its memory is not ours to recode\n", pKernelGsp->sec2PostblA100EccVisits);
++                }
++                else if (!_kgspSec2PostblTimingA100EccSiliconOk(pGpu))
++                {
++                    NV_PRINTF(LEVEL_ERROR,
++                              "SEC2_DEBUG: A100 ECC: refused by the mask revision, the block is "
++                              "written against a silicon revision this card is not\n");
++                }
++                else
++                {
++                    // Five writes per launch, the reference's batching. Nothing in the
++                    // launches is written from the host: the WPR, VPR and MMU-lock
++                    // apertures belong to this card's own firmware.
++                    NvU32 batchAddr[SEC2_POSTBL_TIMING_A100_BATCH];
++                    NvU32 batchVal[SEC2_POSTBL_TIMING_A100_BATCH];
++                    NvU32 batchChk[SEC2_POSTBL_TIMING_A100_BATCH];
++                    NvU32 batchClr[SEC2_POSTBL_TIMING_A100_BATCH];
++                    NvU32 order[NV_ARRAY_ELEMENTS(eccA100)];
++                    NvU32 batchCount = 0;
++                    NvU32 asked = 0;
++                    NvBool bQuiet = NV_FALSE;
++                    NvU32 wpr2Lo;
++                    NvU32 wpr2Hi;
++                    NvU32 eccControl;
++
++                    pKernelGsp->bSec2PostblA100EccDone = NV_TRUE;
++
++                    for (eccI = 0; eccI < NV_ARRAY_ELEMENTS(eccA100); eccI++)
++                    {
++                        if ((groups & eccA100[eccI].group) != 0U)
++                            order[asked++] = eccI;
++                    }
++
++                    // Said once, before any of it: the halves are switchable without a
++                    // rebuild, and a boot whose log does not say what it was asked for
++                    // cannot be told apart from a boot whose half was refused.
++                    NV_PRINTF(LEVEL_ERROR,
++                              "SEC2_DEBUG: A100 ECC: asked groups=0x%x, %u of %u rows, "
++                              "fbSize=0x%llx on %u visit(s)\n", groups, asked,
++                              (NvU32)NV_ARRAY_ELEMENTS(eccA100),
++                              (SEC2_POSTBL_TIMING_WPR_META(pKernelGsp) != NULL)
++                                  ? SEC2_POSTBL_TIMING_WPR_META(pKernelGsp)->fbSize : 0ULL,
++                              pKernelGsp->sec2PostblA100EccVisits);
++
++                    // The three apertures the host half of the recipe writes through
++                    // and the pair that pulls WPR1 down are one launch, the way the
++                    // recipe's privileged table lists them: opening the WPR, VPR and
++                    // MMU-lock masks while the card's own WPR is still up is what made
++                    // this box answer every later launch with NV_ERR_INVALID_FLAGS and
++                    // never bring its GSP up. Both halves of
++                    // the range travel together, so an aperture is never left with the
++                    // firmware's own base and a zeroed top.
++                    eccStatus = _kgspSec2PostblTimingA100Privileged(pGpu, pKernelGsp);
++                    if (eccStatus != NV_OK)
++                    {
++                        NV_PRINTF(LEVEL_ERROR,
++                                  "SEC2_DEBUG: A100 ECC: the privileged launch was refused (0x%x), "
++                                  "giving the permissions back and leaving the rest alone\n",
++                                  eccStatus);
++                        pKernelGsp->bSec2PostblA100GaveUp = NV_TRUE;
++                    }
++
++                    for (eccI = 0; (eccI < asked) && !pKernelGsp->bSec2PostblA100GaveUp;
++                         eccI += batchCount)
++                    {
++                        NvU32 left = asked - eccI;
++
++                        batchCount = (left > SEC2_POSTBL_TIMING_A100_BATCH)
++                                     ? SEC2_POSTBL_TIMING_A100_BATCH : left;
++
++                        for (eccJ = 0; eccJ < batchCount; eccJ++)
++                        {
++                            const NvU32 row = order[eccI + eccJ];
++
++                            batchAddr[eccJ] = eccA100[row].addr;
++                            batchChk[eccJ]  = eccA100[row].chk;
++                            batchClr[eccJ]  = eccA100[row].clr;
++                            batchVal[eccJ]  = eccA100[row].isOr
++                                              ? ((GPU_REG_RD32(pGpu, eccA100[row].addr) & ~eccA100[row].clr)
++                                                 | eccA100[row].val)
++                                              : eccA100[row].val;
++                        }
++
++                        if (_kgspSec2PostblTimingBooterForEcc(pGpu, pKernelGsp))
++                        {
++                            NvBool bLanded = NV_FALSE;
++                            NvU32 eccAttempt;
++
++                            // Twice, and the readback decides which of the two it was:
++                            // the Booter answers 0xffff for a transaction it carried out,
++                            // so an answer of its own says nothing about the writes, and
++                            // the only thing that does is whether the registers now hold
++                            // what the row asked for. A batch whose rows all read back is
++                            // not asked again; one that does not is asked once more before
++                            // the card is believed.
++                            for (eccAttempt = 0U; (eccAttempt < 2U) && (bLanded == NV_FALSE);
++                                 eccAttempt++)
++                            {
++                                NvU32 missed = 0U;
++
++                                eccStatus = kgspSec2PostblTimingRefillPayloadBatch(pGpu, pKernelGsp,
++                                                batchAddr, batchVal, batchCount);
++                                if (eccStatus == NV_OK)
++                                {
++                                    eccStatus = kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
++                                                memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                                }
++
++                                for (eccJ = 0; eccJ < batchCount; eccJ++)
++                                {
++                                    eccRead = GPU_REG_RD32(pGpu, batchAddr[eccJ]);
++                                    if ((eccRead & (batchChk[eccJ] | batchClr[eccJ])) != batchChk[eccJ])
++                                        missed++;
++                                }
++
++                                NV_PRINTF(LEVEL_ERROR,
++                                          "SEC2_DEBUG: A100 ECC launch of %u writes at 0x%08x: attempt %u, "
++                                          "status=0x%x, %u row(s) unreadable\n",
++                                          batchCount, batchAddr[0], eccAttempt + 1U, eccStatus, missed);
++                                bLanded = (missed == 0U) ? NV_TRUE : NV_FALSE;
++                            }
++
++                            if (bLanded == NV_FALSE)
++                            {
++                                // Named row by row, because a half-applied layout is the
++                                // failure that costs a boot: which one is the only clue to
++                                // what the memory controller was told the layout is.
++                                for (eccJ = 0; eccJ < batchCount; eccJ++)
++                                {
++                                    eccRead = GPU_REG_RD32(pGpu, batchAddr[eccJ]);
++                                    if ((eccRead & (batchChk[eccJ] | batchClr[eccJ])) != batchChk[eccJ])
++                                    {
++                                        NV_PRINTF(LEVEL_ERROR,
++                                                  "CMP-ECC GPU%u: A100 row 0x%08x reads 0x%08x, expected 0x%08x "
++                                                  "with 0x%08x cleared\n", pGpu->gpuInstance, batchAddr[eccJ],
++                                                  eccRead, batchChk[eccJ], batchClr[eccJ]);
++                                    }
++                                }
++
++                                NV_PRINTF(LEVEL_ERROR,
++                                          "SEC2_DEBUG: the A100 ECC launch did not land, leaving the rest "
++                                          "alone\n");
++                                pKernelGsp->bSec2PostblA100GaveUp = NV_TRUE;
++                            }
++                        }
++
++                        // The loop's own increment is what advances through the table,
++                        // so the batch size stays whatever this iteration computed: a
++                        // reset here would add zero to the index and relaunch the same
++                        // five writes forever, with the falcon timeout on every pass.
++                        if (pKernelGsp->bSec2PostblA100GaveUp)
++                            break;
++                    }
++
++                    _kgspSec2PostblTimingLogEccState(pGpu, "block");
++
++                    if (pKernelGsp->bSec2PostblA100GaveUp)
++                    {
++                        NV_PRINTF(LEVEL_ERROR,
++                                  "SEC2_DEBUG: A100 ECC: the launches stopped early, giving back what "
++                                  "the privileged launch borrowed and leaving the rest alone\n");
++                        // The apertures that launch opened to the host are the one thing
++                        // that must never be left open: a card whose WPR, VPR and MMU-lock
++                        // masks answer to the host stops being able to boot its own GSP,
++                        // and that is the exact shape this box was left in once. Only what
++                        // that launch borrowed is given back; the masks the table above
++                        // opens for every card stay as the verified build leaves them.
++                        _kgspSec2PostblTimingA100CloseBorrowed(pGpu);
++                    }
++                    else
++                    {
++                        // The last launch's tail leaves WPR2 down, and both halves of
++                        // what follows are only honest while it stays that way: an
++                        // aperture up over memory the scrubber cannot reach comes back
++                        // coded by nothing, and the coverage check would still report the
++                        // range it was asked for.
++                        wpr2Lo = GPU_REG_RD32(pGpu, 0x001fa824U);
++                        wpr2Hi = GPU_REG_RD32(pGpu, 0x001fa828U);
++                        bQuiet = ((wpr2Hi == 0U) && ((wpr2Lo >> 4) != 0U)) ? NV_TRUE : NV_FALSE;
++
++                        NV_PRINTF(LEVEL_ERROR,
++                                  "SEC2_DEBUG: A100 ECC: WPR2 reads 0x%08x:0x%08x after the last launch, %s\n",
++                                  wpr2Lo, wpr2Hi,
++                                  (bQuiet != NV_FALSE) ? "down, as the recipe leaves it"
++                                                       : "not down, which the recipe does not survive");
++
++                        if (bQuiet != NV_FALSE)
++                        {
++                            NV_STATUS scrubStatus = NV_OK;
++
++                            if ((groups & SEC2_POSTBL_TIMING_ECC_SCRUB) != 0U)
++                            {
++                                if ((groups & SEC2_POSTBL_TIMING_ECC_NISO) == 0U)
++                                {
++                                    NV_PRINTF(LEVEL_ERROR,
++                                              "SEC2_DEBUG: A100 ECC: the scrub is asked for without the "
++                                              "permission the scrubber is reached through\n");
++                                }
++                                else
++                                {
++                                    scrubStatus = _kgspSec2PostblTimingScrubFb(pGpu,
++                                        (SEC2_POSTBL_TIMING_WPR_META(pKernelGsp) != NULL)
++                                            ? SEC2_POSTBL_TIMING_WPR_META(pKernelGsp)->fbSize : 0ULL);
++                                }
++                            }
++
++                            if (scrubStatus != NV_OK)
++                            {
++                                // The geometry is what the card's own firmware will be
++                                // told its memory is, and the half of it that carries the
++                                // codes was just refused: handing ranges over on top of
++                                // memory that was never recoded is how the first build
++                                // lost the card, so the transaction ends here.
++                                NV_PRINTF(LEVEL_ERROR,
++                                          "SEC2_DEBUG: A100 ECC: the framebuffer was not recoded "
++                                          "(0x%x), so nothing is handed over and the apertures go "
++                                          "back\n", scrubStatus);
++                                _kgspSec2PostblTimingA100CloseBorrowed(pGpu);
++                            }
++                            else
++                            {
++                                _kgspSec2PostblTimingA100Handover(pGpu, groups);
++
++                                // What the control path answers for this card from now on
++                                // is settled here, from the register the transaction ends
++                                // on: bit0 is MASTER_EN and bit6 SIDEBAND_EN, and a recipe
++                                // that ran leaves both set. An all-ones answer is the PRI
++                                // refusing the read and proves nothing, so it is not the same
++                                // card as one protecting its memory; a run asked for fewer
++                                // groups than that is recorded as what it was, a card whose
++                                // memory is still not coded.
++                                eccControl = GPU_REG_RD32(pGpu, 0x009a0470U);
++                                if ((_kgspSec2PostblTimingRegAbsent(eccControl) == NV_FALSE) &&
++                                    ((eccControl & 0x41U) == 0x41U))
++                                    kgspSec2PostblEccReportedSet(pGpu);
++                            }
++                        }
++                        else
++                        {
++                            // Nothing after this point ran, but the privileged launch
++                            // did, and an aperture left open to the host is the part the
++                            // card cannot boot against: given back even though the rest
++                            // of the transaction was skipped.
++                            _kgspSec2PostblTimingA100CloseBorrowed(pGpu);
++                        }
++
++                        _kgspSec2PostblTimingLogEccState(pGpu, "after");
++                    }
++                }
 +            }
-+            GPU_REG_WR32(pGpu, 0x001fa81cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa820U, 0x00000000U);
-+            GPU_REG_WR32(pGpu, 0x001fa824U, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa828U, 0x00000000U);
-+            GPU_REG_WR32(pGpu, 0x001fa804U, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa808U, 0x00000000U);
-+            GPU_REG_WR32(pGpu, 0x001fa82cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa830U, 0x00000000U);
-+            GPU_REG_WR32(pGpu, 0x001fa80cU, GPU_REG_RD32(pGpu, 0x001fa80cU) & ~0x10U);
++            else if (bCmp)
++            {
++                for (eccI = 0; eccI < NV_ARRAY_ELEMENTS(eccCmp); eccI++)
++                {
++                    GPU_REG_WR32(pGpu, 0x001fa824U, 0xffffffffU);
++                    GPU_REG_WR32(pGpu, 0x001fa828U, 0x00000000U);
++                    eccV = eccCmp[eccI].isOr ? (GPU_REG_RD32(pGpu, eccCmp[eccI].addr) | eccCmp[eccI].val) : eccCmp[eccI].val;
++                    if (_kgspSec2PostblTimingBooterForEcc(pGpu, pKernelGsp))
++                    {
++                        (void) kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp, eccCmp[eccI].addr, eccV);
++                        eccStatus = kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
++                            memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++                    }
++                    // The register is read back because no other check here covers it: the
++                    // Booter reports the launch, not the individual write, and a write
++                    // refused by a privilege mask produces no error.  Every row of this
++                    // table has verified on the two CMP SKUs; the print is what says so.
++                    eccRead = GPU_REG_RD32(pGpu, eccCmp[eccI].addr);
++                    if ((eccCmp[eccI].chk != 0U) &&
++                        ((eccRead & eccCmp[eccI].chk) != eccCmp[eccI].chk))
++                    {
++                        NV_PRINTF(LEVEL_ERROR,
++                                  "CMP-ECC GPU%u: 0x%08x reads 0x%08x, which does not have 0x%08x\n",
++                                  pGpu->gpuInstance, eccCmp[eccI].addr, eccRead,
++                                  eccCmp[eccI].chk);
++                    }
++                }
++
++                GPU_REG_WR32(pGpu, 0x001fa81cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa820U, 0x00000000U);
++                GPU_REG_WR32(pGpu, 0x001fa824U, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa828U, 0x00000000U);
++                GPU_REG_WR32(pGpu, 0x001fa804U, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa808U, 0x00000000U);
++                GPU_REG_WR32(pGpu, 0x001fa82cU, 0xffffffffU); GPU_REG_WR32(pGpu, 0x001fa830U, 0x00000000U);
++                GPU_REG_WR32(pGpu, 0x001fa80cU, GPU_REG_RD32(pGpu, 0x001fa80cU) & ~0x10U);
++            }
 +        }
          plmStatus = kgspSec2PostblTimingRebuildStockSignature(pGpu, pKernelGsp);
          if (plmStatus != NV_OK)

@@ -34,8 +34,8 @@ Implemented functions:
   `--p2p=mailbox`; a bare `--p2p` takes the mailbox route, the one that needs no large
   BAR1 and the only one open to a card on the wide layout.
   The BAR1 route is the older path: capability override, resizable BAR and the
-  BAR1 DMA path, restricted to CMP device ids, and it needs a BAR1 as large as the
-  framebuffer it maps. The mailbox route reaches the peer through the `NV_P2P` write
+  BAR1 DMA path, offered to the three device ids this driver unlocks, and it needs
+  a BAR1 as large as the framebuffer it maps. The mailbox route reaches the peer through the `NV_P2P` write
   mailbox instead, 64 KiB per peer and no framebuffer mapping, so it is the route left to a
   card whose framebuffer outgrows every BAR1 it can be given — and on this hardware it is
   the faster of the two where the card cannot take a large BAR1, at the Gen4 link rate.
@@ -47,8 +47,17 @@ Implemented functions:
 - **Coexistence of soft-unlocked and hardware-unlocked cards, detected automatically.** Each
   card is classified and sized at boot from its own registers, so one build and one driver
   serve a machine that holds both kinds.
-- **PCIe Gen4 on hardware-unlocked cards, on by default.** Every supported card is retrained
-  from Gen1 to Gen2 at driver init. Above Gen2, a per-card sequence supplies the PHY
+- **A card carrying A100 firmware, recognised by device id.** A CMP 170HX reflashed with an
+  A100 80GB PCIe VBIOS enumerates as `10de:20b5` and declares its own 80 GiB, so there is no
+  layout for this driver to write and no link for it to bring up; what is still closed are
+  the SKU locks, and those it gets: ECC, full-rate SMs, P2P on either route, idle HBM
+  power. A genuine A100 80GB PCIe answers to the same id and is treated the same way, and no
+  install-time flag is involved. See
+  [A card that presents itself as an A100](docs/A100.md).
+- **PCIe Gen4 on hardware-unlocked cards, on by default.** Every CMP SKU is retrained
+  from Gen1 to Gen2 at driver init; a card that enumerates as an A100 was trained by
+  its own firmware and is left where it stands, which is the one difference a reader
+  of this bullet has to know about (see the A100 section below). Above Gen2, a per-card sequence supplies the PHY
   initialisation the VBIOS omits; the target is the card's own speed fuses, so a
   soft-unlocked card stays at Gen2 and `--no-gen4` leaves every card there. Every rung of
   that sequence is asked of both ends of the link and confirmed at both ends, which is
@@ -82,10 +91,12 @@ preserved. Beyond the merge itself:
   provides, so an 80 GiB card boots and reports itself as a non-P2P card instead of failing
   the registry check.
 - The 64 GiB ceiling on BAR1 is measured rather than assumed, on both registers behind it
-  (`tools/cmpcap.c`): the card's size table takes no write through config space or through
-  BAR0's MMIO mirror, and the selected-size field answers anything past 64 GiB with the
-  256 MiB the card has at power on. So an 80 GiB card does P2P over the mailbox, not over
-  a larger BAR1.
+  (`tools/cmpcap.c`): under CMP firmware the card's size table takes no write through
+  config space or through BAR0's MMIO mirror, and the selected-size field answers
+  anything past 64 GiB with the 256 MiB the card has at power on. So an 80 GiB card does
+  P2P over the mailbox, not over a larger BAR1. What aperture a card asks for is a
+  property of the firmware face rather than of the board: a card seen carrying an A100
+  VBIOS had come up with a 128 GiB BAR1 without this driver asking for one.
 - Size checks were added to the GSP postbl signature refill: a signature shorter than the
   payload it fills returns an initialisation error instead of writing past the buffer into
   host memory.
@@ -135,6 +146,8 @@ To force a certain memory profile, use the `--profile` option:
 ```bash
 sudo ./install.sh --profile=8gb    # 8GB card → 64GB unlock
 sudo ./install.sh --profile=10gb   # 10GB card → 40GB unlock
+sudo ./install.sh --profile=a100   # a card carrying A100 firmware, which needs no
+                                   # geometry and is recognised without being told
 ```
 
 Then perform a cold reboot (full power off, then boot).
@@ -145,7 +158,7 @@ command for a box of mixed cards:
 
 | On by default | Back it out with |
 | --- | --- |
-| Memory unlock from the profile table (64 GiB on `10de:20c2`, 40 GiB on `10de:2082`) | `--profile=` |
+| Memory unlock from the profile table (64 GiB on `10de:20c2`, 40 GiB on `10de:2082`; nothing written on `10de:20b5`, which declares its own 80 GiB) | `--profile=` |
 | The wide (80 GiB) layout, for a card whose framebuffer fuses were burned | `--no-80g` |
 | The PCIe speed each card's own fuses allow (Gen4 on a burned card, Gen2 on a soft card) | `--no-gen4` |
 | An idle card's HBM clock, lowered by `cmp_hbm_pm` and restored the moment the framebuffer is touched | `--no-hbm-pm` |
@@ -473,6 +486,35 @@ window, so a driver release that moves code costs a line number instead of a hun
 that applies "with fuzz" and lands in the wrong function. A hook whose anchor is
 missing or ambiguous fails the build and says which one.
 
+### A card that presents itself as an A100 (`10de:20b5`)
+
+A CMP 170HX carrying an A100 80GB PCIe VBIOS does not enumerate as a CMP. It reports
+`10de:20b5`, reports its name as an A100 80GB PCIe, and declares ten partitions of eight GiB
+before this driver has written anything, so the memory work described above is already done
+on such a card. The fuses that keep the feature block closed belong to the die and not to the
+firmware, so the SKU locks remain closed under either firmware. The rule for this id is to
+lift those locks and leave the values the card itself provides unchanged:
+
+- the PLM replay, the SM rate selectors, the SM reconfig sweep and the ECC overrides run,
+  plus two writes that only this id makes (a poison override that post-ECO GA100 needs for
+  ECC to be reportable, and the scrubber's privilege mask);
+- no CFG1/LMR geometry write, no framebuffer-size rewrite of the GSP static info, no Gen2
+  straps or Gen4 ladder, no BAR1 resize and no name override — those five are gated on the
+  two CMP ids;
+- forced static BAR1 is treated as AUTO once the framebuffer passes 64 GiB, because that
+  is the largest aperture the CMP's own table was measured to offer, and it is the same
+  downgrade a burned CMP takes when it boots the wide layout. The comparison is against
+  that constant and not against the aperture the card came up with, so a card whose A100
+  VBIOS did bring up a larger BAR1 loses its static window, and with it the BAR1 P2P
+  route, until this is measured on such a card;
+- P2P is wired for both routes, with the mailbox route needing one extra privilege mask
+  opened on this id alone.
+
+None of it is behind a flag, and none of it has been measured on a card here: the
+register contract is inherited from a project that measured it on a converted card.
+[docs/A100.md](docs/A100.md) states which parts are inherited, which are new, and what
+to read in `dmesg` on a real card.
+
 ### Idle HBM power
 
 Everything in the section above is decided once, while the card is coming up, and never
@@ -524,7 +566,7 @@ the stock release and on the patched tree:
 | Layer | Form | Cost of a new release |
 | --- | --- | --- |
 | `dynfb/cmp_dynamic.h`, the policy | copied into the tree whole | none |
-| 15 hooks | spliced at anchors | 7 of them anchor on text our own patches insert, so they cannot move; 8 (`early-geom`, `retry`, `registry`, `bar1`, and the P2P caps and resizable-BAR sites) anchor on lines of the driver's own, and a release that moves one of those fails the build and names that hook. `tests/test_patches.py` checks both halves of that split against the release as shipped |
+| 15 hooks | spliced at anchors | 7 of them anchor on text that this project's patches insert, so they cannot move; 8 (`early-geom`, `retry`, `registry`, `bar1`, and the P2P caps and resizable-BAR sites) anchor on lines of the driver's own, and a release that moves one of those fails the build and names that hook |
 | 14 base patches | context diffs | a release that moves the context rejects the patch, which fails the build and names the patch |
 | 3 BAR1 P2P patches, 2 mailbox P2P patches | context diffs, `--fuzz=0` | applies on every supported release, which the same test checks by applying each set to all of them |
 

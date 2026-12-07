@@ -22,7 +22,8 @@
         NvU32 cmpDevId  = pGpu->idInfo.PCIDeviceID >> 16;
         NvU32 mailbox   = 0;
 
-        if (((cmpDevId == 0x20C2U) || (cmpDevId == 0x2082U)) &&
+        if (((cmpDevId == 0x20C2U) || (cmpDevId == 0x2082U) ||
+             (cmpDevId == 0x20B5U)) &&
             (osReadRegistryDword(pGpu, "CMPEnableP2PMailbox", &mailbox) == NV_OK) &&
             (mailbox == 1))
         {

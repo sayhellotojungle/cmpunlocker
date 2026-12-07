@@ -1,10 +1,19 @@
 --- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
 +++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
-@@ -4942,6 +4942,260 @@
+@@ -4942,6 +4942,269 @@
                        devId);
          }
  
-+
++        //
++        // The straps below are the CMP's. Its firmware restricts the link to 5 GT/s and
++        // leaves out the PHY-init block that would make 16 GT/s trainable, and this
++        // is what removes that restriction.  A card that presents itself as an A100 came up
++        // through an A100 firmware's own PCIe init, so its link already sits where
++        // that firmware put it; asking it to hold Gen2 would take a trained link
++        // down rather than up, which is why this block stays on IsCmpSku while the
++        // PLM and feature-override writes around it do not.
++        //
++        if (_kgspSec2PostblTimingIsCmpSku(pGpu))
 +        {
 +            #define PCIE_GEN2_LINK_CAP_ADDR         0x00088084U
 +            #define PCIE_GEN2_LINK_CAP2_ADDR        0x000880a4U

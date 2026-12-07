@@ -73,6 +73,8 @@ cat > /etc/udev/rules.d/99-cmpunlocker-passthrough.rules <<'EOF'
 # guest can still boot GSP. The card is never reset, so the unlock survives.
 ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="vfio-pci", ATTR{vendor}=="0x10de", ATTR{device}=="0x20c2", RUN+="/usr/local/lib/cmpunlocker/gsp-restore %k"
 ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="vfio-pci", ATTR{vendor}=="0x10de", ATTR{device}=="0x2082", RUN+="/usr/local/lib/cmpunlocker/gsp-restore %k"
+# Same card under an A100 VBIOS; the GSP boot state it needs back is the same.
+ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="vfio-pci", ATTR{vendor}=="0x10de", ATTR{device}=="0x20b5", RUN+="/usr/local/lib/cmpunlocker/gsp-restore %k"
 EOF
 ok "Installed systemd unit and udev rule"
 

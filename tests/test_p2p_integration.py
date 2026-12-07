@@ -31,14 +31,15 @@ BASE_PATCHES = len(repo.patch_order())
 # representations from drifting apart.
 BAR1_NAMES = ("0011-p2p-bar1.patch", "0013-skip-mailbox-peer-preinit.patch",
               "0015-bar1p2p-readcap-override.patch")
-MAILBOX_NAMES = ("0020-mailbox-trap31.patch", "0021-mailbox-trap31-plm.patch")
+MAILBOX_NAMES = ("0020-mailbox-trap31.patch", "0021-mailbox-trap31-plm.patch",
+                 "0022-mailbox-bar1-align-2m.patch")
 BAR1_PATCHES = BASE_PATCHES + len(BAR1_NAMES)
 ALL_PATCHES = BAR1_PATCHES + len(MAILBOX_NAMES)
 
 
 def hunks(path):
     """Read and validate unified-diff counts, returning each old/new context."""
-    lines = path.read_text().splitlines(keepends=True)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     target = None
     i = 0
     while i < len(lines):
@@ -73,13 +74,19 @@ name = pathlib.Path(sys.argv[0]).name
 root = pathlib.Path(os.environ["TEST_ROOT"])
 conf = root / "system/etc/modprobe.d/cmp-pcie-gen2.conf"
 record = {"cmd": name, "args": sys.argv[1:],
-          "config": conf.read_text() if conf.exists() else None}
+          "config": conf.read_text(encoding="utf-8") if conf.exists() else None}
 payload = ""
 if name == "patch":
     payload = sys.stdin.read()
     record["sha256"] = hashlib.sha256(payload.encode()).hexdigest()
 with (root / "events.jsonl").open("a") as stream:
     stream.write(json.dumps(record) + "\n")
+# What the box looks like to the installer.  Two ids is the default because that is
+# the pair every test here was written against; TEST_DEVIDS lets one test ask about a
+# third, because install.sh's own detection is the only code that turns a PCI id into
+# a profile, and a profile that no device id reaches can never be selected.
+DEVIDS = os.environ.get("TEST_DEVIDS", "20c2,2082")
+STOCK_MIB = {"20c2": 8192, "2082": 10240, "20b5": 81920}
 if name == "uname":
     print("p2p-test-kernel")
 elif name == "patch":
@@ -113,10 +120,11 @@ elif name == "nvidia-smi":
     if "--query-gpu=driver_version" in sys.argv:
         print(os.environ["TEST_VERSION"])
     else:
-        print("00000000:01:00.0, 8192\n00000000:02:00.0, 10240")
+        for _n, _dev in enumerate(DEVIDS.split(","), start=1):
+            print("00000000:%02d:00.0, %d" % (_n, STOCK_MIB[_dev]))
 elif name == "lspci":
-    print("01:00.0 3D controller: NVIDIA CMP [10de:20c2]")
-    print("02:00.0 3D controller: NVIDIA CMP [10de:2082]")
+    for _n, _dev in enumerate(DEVIDS.split(","), start=1):
+        print("%02d:00.0 3D controller: NVIDIA CMP [10de:%s]" % (_n, _dev))
 elif name == "curl":
     sys.exit("Offline test unexpectedly attempted a download")
 '''
@@ -141,6 +149,11 @@ class P2PIntegration(unittest.TestCase):
     INSTALL_OPTIONS = ["--no-iommu", "--no-gen2-service", "--no-passthrough"]
 
     def setUp(self):
+        # Everything below runs driver/build.sh under bash, over a tree of POSIX paths,
+        # with patch, make and the systemd commands doubled in a bin directory of their
+        # own while tar, python3 and sha256sum stay real.  Where any of that is missing,
+        # the answer is one skip naming it rather than a failure per assertion.
+        repo.require_bash("tar", "python3", "sha256sum")
         self.temp = tempfile.TemporaryDirectory(prefix=".p2p-test-", dir=ROOT)
         self.addCleanup(self.temp.cleanup)
         self.tmp = Path(self.temp.name)
@@ -158,7 +171,7 @@ class P2PIntegration(unittest.TestCase):
         for script in (self.project / "install.sh", self.project / "driver/build.sh",
                        self.project / "tools/hbm-pm-setup.sh",
                        self.project / "tools/passthrough-setup.sh"):
-            text = script.read_text()
+            text = script.read_text(encoding="utf-8")
             for prefix in ("/lib/modules/", "/lib/firmware/", "/etc/", "/usr/local/",
                            "/proc/", "/sys/", "/boot/"):
                 text = text.replace(prefix, str(self.tmp / "system") + prefix)
@@ -241,12 +254,16 @@ class P2PIntegration(unittest.TestCase):
 
     def run_script(self, script="driver/build.sh", args=(), **env):
         merged = dict(self.env, **env)
-        return subprocess.run(["bash", str(self.project / script), *args],
-                              env=merged, text=True, capture_output=True, timeout=30)
+        # repo.bash(), not "bash": on Windows the name on PATH can be the WSL launcher,
+        # which starts no Linux process at all and answers with a service error, and
+        # every one of the ~120 assertions below would then be a verdict about the host.
+        return subprocess.run([repo.bash(), str(self.project / script), *args],
+                              env=merged, text=True, errors="replace",
+                              capture_output=True, timeout=60)
 
     def events(self, clear=False):
         path = self.tmp / "events.jsonl"
-        events = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
         if clear:
             path.write_text("")
         return events
@@ -268,8 +285,8 @@ class P2PIntegration(unittest.TestCase):
         """
         events = self.successful_build()
         self.assertEqual(sum(e["cmd"] == "patch" for e in events), BASE_PATCHES)
-        self.assertEqual((self.moddir / "p2p_enabled").read_text(), "off\n")
-        self.assertEqual(self.conf.read_text(),
+        self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"), "off\n")
+        self.assertEqual(self.conf.read_text(encoding="utf-8"),
                          'options nvidia cmp_pcie_gen=0 NVreg_EnableResizableBar=1 '
                          'NVreg_RegistryDwords="RmForceEnableGen2=1;RMPcieLinkSpeed=0x15;'
                          'RmForceDisableIomapWC=1;CMPEnable80G=1;CMPEnableHbmPm=1"\n')
@@ -280,7 +297,7 @@ class P2PIntegration(unittest.TestCase):
         result = self.run_script("install.sh", list(self.INSTALL_OPTIONS) + list(options),
                                  **env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return self.conf.read_text()
+        return self.conf.read_text(encoding="utf-8")
 
     def test_a_default_install_asks_for_the_wide_layout_and_the_fused_speed(self):
         """80 GiB and Gen4 are on for an install that was told nothing.
@@ -337,12 +354,12 @@ class P2PIntegration(unittest.TestCase):
         recovery note uses.
         """
         wide = self.installer_conf()
-        wide_stamp = (self.build_root / self.src_name / ".cmpunlocker-stamp").read_text()
+        wide_stamp = (self.build_root / self.src_name / ".cmpunlocker-stamp").read_text(encoding="utf-8")
         conf = self.installer_conf("--no-80g")
         self.assertIn("CMPEnable80G=1", wide)
         self.assertNotIn("CMPEnable80G", conf)
         self.assertNotEqual(wide_stamp,
-                            (self.build_root / self.src_name / ".cmpunlocker-stamp").read_text(),
+                            (self.build_root / self.src_name / ".cmpunlocker-stamp").read_text(encoding="utf-8"),
                             "--no-80g reused the cached wide build")
         conf = self.installer_conf(CMPUNLOCKER_EXPERIMENTAL_80G="0")
         self.assertNotIn("CMPEnable80G", conf)
@@ -367,30 +384,30 @@ class P2PIntegration(unittest.TestCase):
         """
         result = self.run_script("install.sh", list(self.INSTALL_OPTIONS))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("CMPEnableHbmPm=1", self.conf.read_text())
+        self.assertIn("CMPEnableHbmPm=1", self.conf.read_text(encoding="utf-8"))
         self.assertTrue((self.moddir / "cmp_hbm_pm.ko").is_file(),
                         "the governor was not installed")
         self.assertEqual(
-            (self.tmp / "system/etc/modules-load.d/cmpunlocker-hbm.conf").read_text().strip(),
+            (self.tmp / "system/etc/modules-load.d/cmpunlocker-hbm.conf").read_text(encoding="utf-8").strip(),
             "cmp_hbm_pm", "nothing would load the governor on the next boot")
         self.assertIn("cmp_hbm_pm", [e["args"][-1] for e in self.events()
                                      if e["cmd"] == "modprobe"],
                       "the governor was installed and never started")
-        stamp = (self.build_root / self.src_name / ".cmpunlocker-stamp").read_text()
+        stamp = (self.build_root / self.src_name / ".cmpunlocker-stamp").read_text(encoding="utf-8")
         result = self.run_script("install.sh",
                                  list(self.INSTALL_OPTIONS) + ["--no-hbm-pm"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        conf = self.conf.read_text()
+        conf = self.conf.read_text(encoding="utf-8")
         self.assertNotIn("CMPEnableHbmPm", conf)
         self.assertIn("CMPEnable80G=1", conf, "--no-hbm-pm turned off the wide layout too")
         self.assertIn("cmp_pcie_gen=0", conf, "--no-hbm-pm turned the link speed back down")
         self.assertNotEqual(
-            stamp, (self.build_root / self.src_name / ".cmpunlocker-stamp").read_text(),
+            stamp, (self.build_root / self.src_name / ".cmpunlocker-stamp").read_text(encoding="utf-8"),
             "--no-hbm-pm reused the cached build that asked for the masks")
 
     def test_a_switch_that_is_neither_0_nor_1_fails_before_anything_is_built(self):
-        """These used to be off, so a typo meant "stay small" silently, and a third
-        spelling of a switch is never a decision about the card."""
+        """A value that is neither 0 nor 1 is not a decision about the card, so it
+        fails instead of selecting the smaller of the two behaviours."""
         for value in ("2", "yes"):
             for name in ("CMPUNLOCKER_EXPERIMENTAL_80G", "CMPUNLOCKER_EXPERIMENTAL_GEN4",
                          "CMPUNLOCKER_HBM_PM"):
@@ -420,7 +437,7 @@ class P2PIntegration(unittest.TestCase):
                              ("mailbox", "--p2p=mailbox"), ("1", "--p2p=mailbox"),
                              ("0", "--p2p=off")):
             events = self.successful_build(value)
-            self.assertEqual((self.moddir / "p2p_enabled").read_text(),
+            self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"),
                              asked.split("=", 1)[1] + "\n",
                              "CMPUNLOCKER_ENABLE_P2P=%s installed the wrong route" % value)
             argv = [e["argv"] for e in events if e["cmd"] == "dynfb"]
@@ -475,14 +492,14 @@ class P2PIntegration(unittest.TestCase):
         """
         self.successful_build("off")
         stamp = self.build_root / self.src_name / ".cmpunlocker-stamp"
-        off_stamp = stamp.read_text()
-        off_config = self.conf.read_text()
+        off_stamp = stamp.read_text(encoding="utf-8")
+        off_config = self.conf.read_text(encoding="utf-8")
 
         events = self.successful_build("bar1")
         self.assertEqual(sum(e["cmd"] == "patch" for e in events), BAR1_PATCHES)
         self.patch_tail(events, BAR1_NAMES)
-        self.assertNotEqual(stamp.read_text(), off_stamp)
-        self.assertEqual((self.moddir / "p2p_enabled").read_text(), "bar1\n")
+        self.assertNotEqual(stamp.read_text(encoding="utf-8"), off_stamp)
+        self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"), "bar1\n")
         init = next(e for e in events if e["cmd"] == "update-initramfs")
         self.assertIn(";RMForceStaticBar1=1;RMPcieP2PType=1", init["config"])
         self.assertNotIn("CMPEnableP2PMailbox", init["config"])
@@ -494,7 +511,7 @@ class P2PIntegration(unittest.TestCase):
         self.assertEqual(sum(e["cmd"] == "patch" for e in events),
                          BASE_PATCHES + len(MAILBOX_NAMES))
         self.patch_tail(events, MAILBOX_NAMES)
-        self.assertEqual((self.moddir / "p2p_enabled").read_text(), "mailbox\n")
+        self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"), "mailbox\n")
         init = next(e for e in events if e["cmd"] == "update-initramfs")
         self.assertIn(";CMPEnableP2PMailbox=1", init["config"])
         for key in ("RMForceStaticBar1", "RMPcieP2PType"):
@@ -503,8 +520,8 @@ class P2PIntegration(unittest.TestCase):
 
         events = self.successful_build("off")
         self.assertEqual(sum(e["cmd"] == "patch" for e in events), BASE_PATCHES)
-        self.assertEqual(stamp.read_text(), off_stamp)
-        self.assertEqual(self.conf.read_text(), off_config)
+        self.assertEqual(stamp.read_text(encoding="utf-8"), off_stamp)
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), off_config)
         self.assertFalse(any(e["cmd"] == "modprobe" for e in events))
 
     def test_a_build_from_the_old_switch_still_demands_a_cold_boot(self):
@@ -526,7 +543,7 @@ class P2PIntegration(unittest.TestCase):
     def test_patch_edit_invalidates_cached_build(self):
         self.successful_build("bar1")
         patch = self.project / "driver/patches/p2p/0011-p2p-bar1.patch"
-        patch.write_text("Fixture revision\n" + patch.read_text())
+        patch.write_text("Fixture revision\n" + patch.read_text(encoding="utf-8"))
         events = self.successful_build("bar1")
         self.assertEqual(sum(e["cmd"] == "patch" for e in events), BAR1_PATCHES)
 
@@ -547,31 +564,31 @@ class P2PIntegration(unittest.TestCase):
         options = ["--no-iommu", "--no-gen2-service", "--no-passthrough"]
         result = self.run_script("install.sh", options, CMPUNLOCKER_ENABLE_P2P="bar1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.moddir / "p2p_enabled").read_text(), "off\n")
+        self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"), "off\n")
         # A bare --p2p names the feature and takes the default route, and the default is
         # the mailbox: a card on the wide layout has no BAR1 that covers its
         # framebuffer, so the BAR1 route cannot be what an unnamed request gets.
         result = self.run_script("install.sh", options + ["--p2p", "--profile=10gb"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.moddir / "p2p_enabled").read_text(), "mailbox\n")
-        self.assertEqual((self.moddir / "card_profile").read_text(), "mixed\n")
-        self.assertIn("20c2 8gb 65536", (self.moddir / "gpu_inventory").read_text())
-        self.assertIn("2082 10gb 40960", (self.moddir / "gpu_inventory").read_text())
-        self.assertIn("CMPEnableP2PMailbox=1", self.conf.read_text())
-        self.assertNotIn("RMForceStaticBar1", self.conf.read_text())
+        self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"), "mailbox\n")
+        self.assertEqual((self.moddir / "card_profile").read_text(encoding="utf-8"), "mixed\n")
+        self.assertIn("20c2 8gb 65536", (self.moddir / "gpu_inventory").read_text(encoding="utf-8"))
+        self.assertIn("2082 10gb 40960", (self.moddir / "gpu_inventory").read_text(encoding="utf-8"))
+        self.assertIn("CMPEnableP2PMailbox=1", self.conf.read_text(encoding="utf-8"))
+        self.assertNotIn("RMForceStaticBar1", self.conf.read_text(encoding="utf-8"))
         # The other route is still there, and naming it is what selects it.
         result = self.run_script("install.sh", options + ["--p2p=bar1"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.moddir / "p2p_enabled").read_text(), "bar1\n")
-        self.assertIn("RMForceStaticBar1=1", self.conf.read_text())
-        self.assertNotIn("CMPEnableP2PMailbox", self.conf.read_text())
+        self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"), "bar1\n")
+        self.assertIn("RMForceStaticBar1=1", self.conf.read_text(encoding="utf-8"))
+        self.assertNotIn("CMPEnableP2PMailbox", self.conf.read_text(encoding="utf-8"))
         # The same script, spelled out: what the flag selects has to reach the
         # build, and what the build writes has to say mailbox and nothing else.
         result = self.run_script("install.sh", options + ["--p2p=mailbox"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.moddir / "p2p_enabled").read_text(), "mailbox\n")
-        self.assertIn("CMPEnableP2PMailbox=1", self.conf.read_text())
-        self.assertNotIn("RMForceStaticBar1", self.conf.read_text())
+        self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"), "mailbox\n")
+        self.assertIn("CMPEnableP2PMailbox=1", self.conf.read_text(encoding="utf-8"))
+        self.assertNotIn("RMForceStaticBar1", self.conf.read_text(encoding="utf-8"))
         help_text = self.run_script("install.sh", ["--help"]).stdout
         for advertised in ("--p2p=bar1", "--p2p=mailbox", "--p2p=off",
                            "--no-80g", "--no-gen4", "--no-hbm-pm"):
@@ -590,7 +607,7 @@ class P2PIntegration(unittest.TestCase):
         self.assertIn("initramfs was not rebuilt", result.stderr)
         self.assertNotIn("initramfs rebuilt", result.stdout)
         self.assertTrue(self.conf.exists())
-        self.assertEqual((self.moddir / "p2p_enabled").read_text(), "bar1\n")
+        self.assertEqual((self.moddir / "p2p_enabled").read_text(encoding="utf-8"), "bar1\n")
         self.assertFalse(any(e["cmd"] == "modprobe" for e in self.events(clear=True)))
         self.successful_build("bar1")
 
@@ -604,21 +621,73 @@ class P2PIntegration(unittest.TestCase):
         self.assertFalse(any(e["cmd"] in ("patch", "make") for e in self.events()))
 
     def test_all_profiles_and_missing_optional_patch_manifest(self):
-        for profile in ("8gb", "10gb", "mixed"):
+        for profile in ("8gb", "10gb", "mixed", "a100"):
             self.successful_build("bar1", CMPUNLOCKER_CARD_PROFILE=profile)
-            self.assertEqual((self.moddir / "card_profile").read_text().strip(), profile)
+            self.assertEqual((self.moddir / "card_profile").read_text(encoding="utf-8").strip(), profile)
+        # The A100 face's own default route is the mailbox one, and it is the only
+        # build that carries the 2 MiB BAR1 alignment patch, so it has to build too.
+        self.successful_build("mailbox", CMPUNLOCKER_CARD_PROFILE="a100")
         # Both paths are checked on every build, not the one being built: a tree
         # that lost the mailbox trap today cannot build it tomorrow either, and
-        # finding that out at the first --p2p=mailbox is too late a place.
-        for name, mode in (("0011-p2p-bar1.patch", "off"),
-                          ("0020-mailbox-trap31.patch", "off"),
-                          ("0021-mailbox-trap31-plm.patch", "bar1")):
+        # finding that out at the first --p2p=mailbox is too late a place.  The
+        # manifest is the later of the two existence checks, so it is the message
+        # for a patch this build does not need; a patch it does need is refused by
+        # the build itself, by name, before the manifest is read.
+        for name, unneeded, needed in (("0011-p2p-bar1.patch", "off", "bar1"),
+                                       ("0020-mailbox-trap31.patch", "off", "mailbox"),
+                                       ("0021-mailbox-trap31-plm.patch", "bar1", "mailbox"),
+                                       ("0022-mailbox-bar1-align-2m.patch", "bar1",
+                                        "mailbox")):
             (self.project / "driver/patches/p2p" / name).unlink()
-            result = self.run_script(CMPUNLOCKER_ENABLE_P2P=mode)
+            self.events(clear=True)
+            result = self.run_script(CMPUNLOCKER_ENABLE_P2P=unneeded)
             self.assertNotEqual(result.returncode, 0, "%s went unnoticed" % name)
             self.assertIn("optional P2P patch missing", result.stderr)
+            result = self.run_script(CMPUNLOCKER_ENABLE_P2P=needed)
+            self.assertNotEqual(result.returncode, 0, "%s went unnoticed" % name)
+            self.assertIn("Missing patch:", result.stderr)
+            self.assertIn(name, result.stderr)
+            # Neither refusal is allowed to have already started patching: the
+            # patch-existence loop and the manifest both run ahead of the source tree,
+            # so a recorded patch(1) or make would mean the build had committed to a
+            # tree it was about to find unpatchable.
+            self.assertEqual({e["cmd"] for e in self.events(clear=True)}
+                             & {"patch", "make"}, set())
             (self.project / "driver/patches/p2p" / name).write_bytes(
                 (repo.ROOT / "driver/patches/p2p" / name).read_bytes())
+
+    def test_a_card_presenting_itself_as_an_a100_is_detected_and_recorded(self):
+        """install.sh's own detection, the only thing that turns a PCI id into a profile.
+
+        The A100 face is chosen by device id and by nothing else - no flag, no inventory
+        left behind by an earlier run - so the three things an operator would look at are
+        asserted here instead of assumed: the card is counted as an a100 rather than
+        skipped, the label written beside the module says a100, and the per-card inventory
+        the install writes records the 81920 MiB the card declares, which is a number
+        this install neither produced nor can change.
+        """
+        result = self.run_script("install.sh", list(self.INSTALL_OPTIONS),
+                                 CMPUNLOCKER_ENABLE_P2P="mailbox", TEST_DEVIDS="20b5")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        out = result.stdout + result.stderr
+        self.assertIn("(10de:20b5) \u2192 a100", out)
+        self.assertIn("Unlock geometry: none written", out)
+        self.assertEqual((self.moddir / "card_profile").read_text(encoding="utf-8").strip(), "a100")
+        self.assertIn("20b5 a100 81920", (self.moddir / "gpu_inventory").read_text(encoding="utf-8"))
+
+        # And in a box that has all three ids, the A100 face must not turn the install
+        # into an a100-only one, nor make the two SKUs that do need a geometry write
+        # share a label with a card that must not get one.
+        self.events(clear=True)
+        result = self.run_script("install.sh", list(self.INSTALL_OPTIONS),
+                                 CMPUNLOCKER_ENABLE_P2P="mailbox",
+                                 TEST_DEVIDS="20c2,2082,20b5")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.moddir / "card_profile").read_text(encoding="utf-8").strip(), "mixed")
+        inventory = (self.moddir / "gpu_inventory").read_text(encoding="utf-8")
+        self.assertEqual(len([line for line in inventory.splitlines() if line.strip()]), 3)
+        self.assertIn("20b5 a100 81920", inventory)
+        self.assertIn("20c2 8gb 65536", inventory)
 
     def test_the_patch_lists_are_the_ones_build_sh_selects(self):
         """The names above are typed; the ones build.sh reads are the contract."""
@@ -650,10 +719,10 @@ class P2PIntegration(unittest.TestCase):
                                     for i in range(1, max(positions) + 1)))
         for patch in patches:
             result = subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1"],
-                                    input=patch.read_text(), cwd=fixture,
+                                    input=patch.read_text(encoding="utf-8"), cwd=fixture,
                                     text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0, str(patch) + result.stdout + result.stderr)
-        text = (fixture / "src/nvidia/src/kernel/platform/p2p/p2p_caps.c").read_text()
+        text = (fixture / "src/nvidia/src/kernel/platform/p2p/p2p_caps.c").read_text(encoding="utf-8")
         self.assertIn("forcing read cap OK", text)
         self.assertNotIn("hostsys commonSwitch=", text)
 
@@ -662,12 +731,12 @@ class P2PIntegration(unittest.TestCase):
         # Compile the inserted C blocks with minimal types and exercise the
         # actual device-ID guards, preserving arbitrary stock status values.
         def additions(name):
-            lines = (ROOT / "driver/patches/p2p" / name).read_text().splitlines()
+            lines = (ROOT / "driver/patches/p2p" / name).read_text(encoding="utf-8").splitlines()
             return "\n".join(line[1:] for line in lines
                              if line.startswith("+") and not line.startswith("+++"))
         def payload(rel):
             """A dynfb hook's inserted text, which is the same code from a patch now."""
-            return (ROOT / "driver/dynfb" / rel).read_text()
+            return (ROOT / "driver/dynfb" / rel).read_text(encoding="utf-8")
 
         source = '''#include <assert.h>
 #include <string.h>
@@ -701,27 +770,31 @@ void readcap(OBJGPU *pGpu, NvU32 *pP2PReadCapStatus) {
 ''' + additions("0015-bar1p2p-readcap-override.patch") + '''
 }
 int main(void) {
-    unsigned ids[] = {0x20c2, 0x2082, 0x20b0, 0x1234};
-    for (unsigned i = 0; i < 4; ++i) {
+    /* The first three are the cards this driver unlocks: the two CMP SKUs and a CMP
+     * carrying an A100 VBIOS, which answers to 0x20b5.  The other two are here so that
+     * "a card this driver does not know" is a case the guard has to fail on: 0x20b0
+     * is a real NVIDIA GA100 that this driver does not unlock, and 0x1234 is nothing. */
+    unsigned ids[] = {0x20c2, 0x2082, 0x20b5, 0x20b0, 0x1234};
+    for (unsigned i = 0; i < 5; ++i) {
         OBJGPU gpu = {{(ids[i] << 16) | 0x10de}, 7, 9};
         NvU32 status = 3;
         caps(&gpu); readcap(&gpu, &status);
-        assert(gpu.pcieP2PReadCaps == (i < 2 ? 0 : 7));
-        assert(gpu.pcieP2PWriteCaps == (i < 2 ? 0 : 9));
-        assert(status == (i < 2 ? 0 : 3));
+        assert(gpu.pcieP2PReadCaps == (i < 3 ? 0 : 7));
+        assert(gpu.pcieP2PWriteCaps == (i < 3 ? 0 : 9));
+        assert(status == (i < 3 ? 0 : 3));
         status = 0; readcap(&gpu, &status); assert(status == 0);
     }
-    // The guard, in all four combinations: only a CMP, only with the key, only
-    // with the trap's mask actually open.  The middle case is the whole reason
-    // this hook is not the unconditional one above.
-    for (unsigned i = 0; i < 4; ++i) {
+    // The guard, in all four combinations: only a card this driver unlocks, only with
+    // the key, only with the trap's mask open.  The middle case is the reason this hook
+    // is not the unconditional variant above.
+    for (unsigned i = 0; i < 5; ++i) {
         NvU32 plms[] = {0xFFFFFFFFU, 0xFFFFFF8FU, 0xFFFFFFFFU};
         NvU32 keys[] = {1, 1, 0};
         for (int t = 0; t < 3; ++t) {
             OBJGPU gpu = {{(ids[i] << 16) | 0x10de}, 7, 9};
             g_plm = plms[t]; g_key = keys[t];
             mailbox_caps(&gpu);
-            int armed = (i < 2) && (t == 0);
+            int armed = (i < 3) && (t == 0);
             assert(gpu.pcieP2PReadCaps == (armed ? 0 : 7));
             assert(gpu.pcieP2PWriteCaps == (armed ? 0 : 9));
         }

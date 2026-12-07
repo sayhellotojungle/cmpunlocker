@@ -6,8 +6,8 @@ anchor, not by a context window, so a release that moves code around changes a
 line number and nothing else.  A missing or ambiguous anchor is a hard error,
 which is the failure mode a build wants; a patch that applies "with fuzz" is the
 failure mode it does not want, because a fuzzy hunk lands somewhere plausible in
-the wrong function.  Most anchors are lines our own earlier patches insert, which
-makes them independent of the release by construction.
+the wrong function.  Most anchors are lines that this project's patches insert,
+which makes them independent of the release by construction.
 
 The policy itself is cmp_dynamic.h, copied next to the other GSP headers; the
 payloads in hooks/ are what gets spliced in at each anchor, and each of them is
@@ -56,12 +56,13 @@ FILES = {
 # The pair must occur exactly once in the file.
 HOOKS = [
     # The policy, above every user of it, and below the two things it reads: the
-    # registry strings, and the WPR meta accessor our own sec2 patch defines.  Both
-    # are stock-include-ordered, so the anchor is the end of that patch's helper:
-    # our own text, which no driver release moves, and which guarantees everything
-    # the header needs has been declared already.
+    # registry strings, and the WPR meta accessor defined by
+    # sec2-postbl-plm-ss-cfg.patch.  Both are stock-include-ordered, so the anchor is
+    # the end of that patch's SKU gate, _kgspSec2PostblTimingEnabled(): text added by
+    # this project rather than by a driver release, which guarantees that everything
+    # the header requires has been declared already.
     ("include", "gsp",
-     "            devId == SEC2_POSTBL_TIMING_CMP_170HX_10GB_PCI_DEVICE_ID);\n}\n",
+     "            (pGpu->idInfo.PCIDeviceID >> 16) == SEC2_POSTBL_TIMING_A100_PCI_DEVICE_ID);\n}\n",
      "", "hooks/include.c"),
 
     # The one decision, before the WPR is placed against the framebuffer.
@@ -109,7 +110,7 @@ HOOKS = [
      "                    return NV_ERR_INVALID_REGISTRY_KEY;\n",
      "hooks/bar1.c"),
 
-    # Gen4, in the order the driver runs it.  Both nv.c anchors are lines our own
+    # Gen4, in the order the driver runs it.  Both nv.c anchors are lines that
     # pcie-gen2-probe-retrain.patch inserts, so they hold across releases; the
     # call site is placed first because the function below also contains that
     # call (as its fallback) and would otherwise make the anchor ambiguous.

@@ -43,10 +43,17 @@ normalize_bus_id() {
     fi
 }
 
+# The three card identities this driver has a path for.  20c2 and 2082 are the two
+# CMP 170HX SKUs, whose capacity this driver writes; 20b5 is a CMP 170HX reflashed
+# with an A100 80GB PCIe VBIOS, which enumerates as an A100 and already declares its
+# own 80GB, so its profile carries no geometry to write and asks only for the SKU
+# locks (ECC, FP64, P2P) to be lifted.  A genuine A100 80GB PCIe reports the same id
+# and is treated the same way; see docs/A100.md.
 profile_from_devid() {
     case "$1" in
         20c2) echo "8gb" ;;
         2082) echo "10gb" ;;
+        20b5) echo "a100" ;;
         *) echo "unsupported" ;;
     esac
 }
@@ -55,6 +62,7 @@ expected_mib_for_profile() {
     case "$1" in
         8gb) echo "65536" ;;
         10gb) echo "40960" ;;
+        a100) echo "81920" ;;
         *) echo "" ;;
     esac
 }

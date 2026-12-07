@@ -9,11 +9,11 @@ diff --git a/src/nvidia/arch/nvalloc/unix/src/escape.c b/src/nvidia/arch/nvalloc
  
  #define NV_CTL_DEVICE_ONLY(nv)                 \
  {                                              \
-@@ -834,6 +835,58 @@ NV_STATUS RmIoctl(
+@@ -834,6 +835,58 @@
  
              Nv04ControlWithSecInfo(pApi, secInfo);
  
-+            if (rmapiIsCmp170hxGpu(pApi->hClient, pApi->hObject))
++            if (rmapiIsReportedEccGpu(pApi->hClient, pApi->hObject))
 +            {
 +                if (pApi->cmd == 0x20800157U)
 +                    pApi->status = NV_OK;
@@ -71,22 +71,26 @@ diff --git a/src/nvidia/arch/nvalloc/unix/src/escape.c b/src/nvidia/arch/nvalloc
 diff --git a/src/nvidia/inc/kernel/rmapi/exports.h b/src/nvidia/inc/kernel/rmapi/exports.h
 --- a/src/nvidia/inc/kernel/rmapi/exports.h
 +++ b/src/nvidia/inc/kernel/rmapi/exports.h
-@@ -124,4 +124,6 @@ void        Nv04UnmapMemoryDmaWithSecInfo         (NVOS47_PARAMETERS*, API_SECUR
+@@ -124,4 +124,6 @@
  void        Nv04DupObjectWithSecInfo              (NVOS55_PARAMETERS*, API_SECURITY_INFO);
  void        Nv04ShareWithSecInfo                  (NVOS57_PARAMETERS*, API_SECURITY_INFO);
  
-+NvBool      rmapiIsCmp170hxGpu                    (NvHandle hClient, NvHandle hObject);
++NvBool      rmapiIsReportedEccGpu                 (NvHandle hClient, NvHandle hObject);
 +
  #endif // _EXPORTS_H
 diff --git a/src/nvidia/src/kernel/rmapi/control.c b/src/nvidia/src/kernel/rmapi/control.c
 --- a/src/nvidia/src/kernel/rmapi/control.c
 +++ b/src/nvidia/src/kernel/rmapi/control.c
-@@ -43,6 +43,42 @@
+@@ -43,6 +43,56 @@
  #include "ctrl/ctrl2080/ctrl2080tmr.h" // NV2080_CTRL_CMD_TIMER_SCHEDULE
  #include "ctrl/ctrl2080/ctrl2080fb.h" // NV2080_CTRL_CMD_FB_GET_MEM_ALIGNMENT
  
++// kernel_gsp.c keeps this record: it is made once per card, by the transaction that
++// turns the coding on, from the register that transaction ends on.
++NvBool kgspSec2PostblEccIsReported(const void *pGpuKey);
++
 +NvBool
-+rmapiIsCmp170hxGpu
++rmapiIsReportedEccGpu
 +(
 +    NvHandle hClient,
 +    NvHandle hObject
@@ -118,7 +122,17 @@ diff --git a/src/nvidia/src/kernel/rmapi/control.c b/src/nvidia/src/kernel/rmapi
 +    if (bApiLockTaken)
 +        rmapiLockRelease();
 +
-+    return (devId == 0x20C2) || (devId == 0x2082);
++    // The two CMP SKUs have been answered as ECC-enabled since this patch existed, and
++    // their own block has always written the layout words from the host. A card that
++    // enumerates as an A100 is only answered once the transaction that turns the coding
++    // on has recorded that it landed: ECC there is asked for at boot, and it can be
++    // declined by the mask revision, refused by the Booter, or not asked for at all.
++    // A card that is not protecting its memory has to keep saying so, in a driver where
++    // the answer is a standing statement rather than a probe.
++    if ((devId == 0x20C2) || (devId == 0x2082))
++        return NV_TRUE;
++
++    return kgspSec2PostblEccIsReported(pGpu);
 +}
 +
  static NV_STATUS

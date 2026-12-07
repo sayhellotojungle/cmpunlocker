@@ -1,0 +1,18 @@
+# Every file in this tree is text that something on the Linux side reads: bash, patch,
+# gcc, python, and the tests, which read the bytes the repository stores rather than the
+# bytes this platform would prefer.  A working copy that turns a script into CRLF makes
+# `bash -n`, `patch -p1` and `shellcheck` disagree with the code, and the failure looks
+# like a bug in the change under test rather than a checkout artefact - which, on a
+# Windows checkout with core.autocrlf, is exactly what it would be.  The index has always
+# held LF; this says so on every platform instead of leaving it to the clone.
+* text eol=lf
+
+# Nothing in the tree is binary today and everything that could arrive from a test run
+# is, so the list is here before the first one rather than after a mangled blob.
+*.bin binary
+*.rom binary
+*.ko binary
+*.tar binary
+*.gz binary
+*.png binary
+*.jpg binary

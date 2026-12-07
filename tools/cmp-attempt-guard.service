@@ -1,0 +1,37 @@
+[Unit]
+# cmpunlocker: the guard for a boot that may not come back.  See tools/cmp-attempt.sh for
+# what it decides, and docs/BOOT-RECOVERY.zh-CN.md for how to arm one.
+#
+# Before the modules load, because loading the modules is the thing that hangs, and an
+# order anywhere later means the unit is writing its verdict about a boot that has already
+# failed.  DefaultDependencies=no because the ordinary dependencies pull in the local
+# filesystem and the block device, which on this bench is a ZFS root whose import is
+# exactly the kind of thing that could be the thing that hangs.
+#
+# After systemd-remount-fs.service, and this is the one ordering that is not about the
+# race: the counter lives in /etc, and a unit started before the root is remounted
+# read-write gets a /etc it can read and not write.  The first version of this guard ran
+# there, printed "boot 1 of 2", left tries at 0, and did not roll anything back on the
+# boot that needed it.  Now the script refuses to pretend it counted, and this ordering is
+# what makes refusing rare rather than permanent.  Counting once per boot id means that a
+# box whose initrd also carries this unit spends one boot's worth, not two.
+#
+# ConditionPathExists is what makes this inert on a box that is not attempting anything:
+# no marker, no run, no effect on a normal boot at all.
+Description=cmpunlocker: count the boot-time attempt, roll it back if the boot did not come back
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=systemd-modules-load.service
+ConditionPathExists=/etc/cmpunlocker/attempt
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cmp-attempt boot-check
+
+[Install]
+# sysinit.target and not multi-user.target: the thing that hangs here is the modules
+# loading, and a unit that starts after they have loaded reports on a boot already lost.
+# The rw remount is the one thing it does wait for, because the counter it writes lives
+# in /etc -- see the After= above.
+WantedBy=sysinit.target

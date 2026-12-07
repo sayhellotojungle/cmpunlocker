@@ -1,0 +1,73 @@
+Make the P2P mailbox cost the CMP 2 MiB of BAR1 instead of 512 MiB.
+
+RM reserves the bottom of BAR1 for the P2P write mailboxes and starts the statically
+mapped framebuffer above them, aligned up to the largest page size a BAR1 mapping can
+use, which is 512 MiB.  The mailboxes themselves are 64 KiB per peer, 512 KiB in all, so
+on any card with a BAR1 large enough for that not to matter the padding is invisible; on
+a CMP it is not.  Its resizable-BAR table stops at 64 GiB, and the 8 GB SKU unlocked
+to 64 GiB leaves nothing above the framebuffer for a window that starts half a gigabyte
+into the BAR: kbusIsStaticBar1Supported_TU102 reports the BAR1 too small, the static
+mapping is dropped, and with it the route that maps a peer's framebuffer (the AUTO branch
+reports it, and dynfb/hooks/bar1.c prevents the forced branch from being fatal).  At 2
+MiB the same BAR1 holds the mailboxes and the whole framebuffer.
+
+Both files change together because they state the same requirement twice:
+kern_bus_gm107.c selects the offset at which the statically mapped framebuffer begins,
+and kern_bus_tu102.c charges that padding to the BAR1 size it requires before enabling
+the mapping automatically.  Changing one site to 2 MiB while the other still requires
+512 MiB of room for the padding only moves the refusal to the other file.
+
+The 2 MiB granularity is not an arbitrary safe value: it is the page size the static
+mapping is built from, RM_PAGE_SIZE_HUGE, which kbusEnableStaticBar1Mapping_TU102
+already selects for the mapping regardless of how the offset was aligned.  What a CMP
+forgoes is the option of a 512 MiB-page mapping through the *dynamic* half of BAR1,
+which is requested by an explicit BUS_MAP_FB_FLAGS_PAGE_SIZE_512M from a caller, and no
+caller on this card makes that request.  Applied only with --p2p=mailbox, because the
+padding belongs to the mailboxes: with no mailbox and no console the stock expression
+aligns zero, which is zero at any granularity.
+
+--- a/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c
++++ b/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c
+@@ -1191,7 +1191,22 @@
+         // This up to (but not including) 512MB of BAR1 space will still be allocatable in
+         // the dynamic region
+         //
+-        NvU64 bar1Offset = NV_ALIGN_UP(consoleSize + pKernelBus->p2pPcie.writeMailboxTotalSize, RM_PAGE_SIZE_512M);
++        // cmpunlocker: on a CMP 170HX that granularity costs more BAR1 than the board
++        // can provide, so this card aligns to 2 MiB, the page size the static mapping
++        // itself uses.  The padding is then the 512 KiB of mailboxes rather than the
++        // 512 MiB that alignment to 512 MiB would add.  0x20C2 is the 8 GB SKU, 0x2082
++        // the 10 GB SKU, 0x20B5 a CMP carrying an A100 VBIOS.  The 64 GiB figure is
++        // what the CMP's own resizable-BAR table was measured to offer; a card whose
++        // A100 firmware provided a larger aperture loses nothing here either, because a
++        // smaller alignment leaves the framebuffer at least as much of the BAR.
++        // kern_bus_tu102.c charges the same padding to its own check; the two have to
++        // agree.
++        //
++        NvU32 cmpDevId = pGpu->idInfo.PCIDeviceID >> 16;
++        NvU32 bar1Align = ((cmpDevId == 0x20C2U) || (cmpDevId == 0x2082U) ||
++                           (cmpDevId == 0x20B5U)) ? RM_PAGE_SIZE_2M : RM_PAGE_SIZE_512M;
++        NvU64 bar1Offset = NV_ALIGN_UP(consoleSize + pKernelBus->p2pPcie.writeMailboxTotalSize,
++                                       bar1Align);
+         // Enable the static BAR1 mapping for the BAR1 P2P
+         NV_ASSERT_OK_OR_GOTO(rmStatus,
+                              kbusEnableStaticBar1Mapping_HAL(pGpu, pKernelBus, gfid, bar1Offset),
+--- a/src/nvidia/src/kernel/gpu/bus/arch/turing/kern_bus_tu102.c
++++ b/src/nvidia/src/kernel/gpu/bus/arch/turing/kern_bus_tu102.c
+@@ -493,7 +493,15 @@
+                 //
+                 if ((consoleSize != 0) || (mailboxSize != 0))
+                 {
+-                    requiredAutoBar1Size += RM_PAGE_SIZE_512M - ((consoleSize + mailboxSize) % RM_PAGE_SIZE_512M);
++                    // cmpunlocker: this is the other half of the alignment
++                    // kbusInitBar1_GM107 applies, so it is the other half of the card
++                    // test that decides it; see the comment there.
++                    NvU32 cmpDevId  = pGpu->idInfo.PCIDeviceID >> 16;
++                    NvU64 bar1Align = ((cmpDevId == 0x20C2U) || (cmpDevId == 0x2082U) ||
++                                       (cmpDevId == 0x20B5U)) ? RM_PAGE_SIZE_2M
++                                                              : RM_PAGE_SIZE_512M;
++
++                    requiredAutoBar1Size += bar1Align - ((consoleSize + mailboxSize) % bar1Align);
+                 }
+ 
+                 if (bar1VASizeAligned >= requiredAutoBar1Size)

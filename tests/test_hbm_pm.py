@@ -24,20 +24,20 @@ import yaml
 
 import repo
 
-PATCH = (repo.ROOT / "driver/patches/sec2-postbl-plm-ss-cfg.patch").read_text()
-BUILD = (repo.ROOT / "driver/build.sh").read_text()
-MODULE = (repo.ROOT / "driver/hbm-pm/cmp_hbm_pm.c").read_text()
-MAKEFILE = (repo.ROOT / "driver/hbm-pm/Makefile").read_text()
-SETUP = (repo.ROOT / "tools/hbm-pm-setup.sh").read_text()
-INSTALL = (repo.ROOT / "install.sh").read_text()
-REMOVE = (repo.ROOT / "remove.sh").read_text()
-VERIFY = (repo.ROOT / "verify.sh").read_text()
-KEEPER = (repo.ROOT / "tools/hbm-lease.py").read_text()
-UNIT = (repo.ROOT / "tools/cmp-hbm-lease.service").read_text()
-DOC = (repo.ROOT / "docs/HBM-PM.md").read_text()
-README = (repo.ROOT / "README.md").read_text()
-CREDITS = (repo.ROOT / "CREDITS.md").read_text()
-CONSTANTS = yaml.safe_load((repo.ROOT / "common/constants.yaml").read_text())
+PATCH = (repo.ROOT / "driver/patches/sec2-postbl-plm-ss-cfg.patch").read_text(encoding="utf-8")
+BUILD = (repo.ROOT / "driver/build.sh").read_text(encoding="utf-8")
+MODULE = (repo.ROOT / "driver/hbm-pm/cmp_hbm_pm.c").read_text(encoding="utf-8")
+MAKEFILE = (repo.ROOT / "driver/hbm-pm/Makefile").read_text(encoding="utf-8")
+SETUP = (repo.ROOT / "tools/hbm-pm-setup.sh").read_text(encoding="utf-8")
+INSTALL = (repo.ROOT / "install.sh").read_text(encoding="utf-8")
+REMOVE = (repo.ROOT / "remove.sh").read_text(encoding="utf-8")
+VERIFY = (repo.ROOT / "verify.sh").read_text(encoding="utf-8")
+KEEPER = (repo.ROOT / "tools/hbm-lease.py").read_text(encoding="utf-8")
+UNIT = (repo.ROOT / "tools/cmp-hbm-lease.service").read_text(encoding="utf-8")
+DOC = (repo.ROOT / "docs/HBM-PM.md").read_text(encoding="utf-8")
+README = (repo.ROOT / "README.md").read_text(encoding="utf-8")
+CREDITS = (repo.ROOT / "CREDITS.md").read_text(encoding="utf-8")
+CONSTANTS = yaml.safe_load((repo.ROOT / "common/constants.yaml").read_text(encoding="utf-8"))
 MASKS = CONSTANTS["unlocks"]["privilege_masks"]["registers"]
 GOVERNOR = CONSTANTS["unlocks"]["hbm_pm"]
 
@@ -64,8 +64,13 @@ def test_the_gate_the_booter_asks_for_is_the_gate_the_build_writes():
     """
     asked = set(re.findall(r'osReadRegistryDword\(pGpu, "([A-Za-z0-9]+)"', PATCH))
     written = set(re.findall(r'REGISTRY_DWORDS\+=";([A-Za-z0-9]+)=1"', BUILD))
-    assert asked == {"CMPEnableHbmPm"}, asked
-    missing = asked - written
+    # One of the keys the patch asks for is a narrowing knob rather than a feature: it
+    # picks which halves of the A100's ECC recipe run, and the only person who has a
+    # reason to set it is the one standing at the card with a serial console. build.sh
+    # asking for it would make every build a debug build.
+    hand_set = {"CMPA100EccGroups"}
+    assert asked == {"CMPEnableHbmPm", "CMPA100Booter", "CMPA100Ecc"} | hand_set, asked
+    missing = asked - written - hand_set
     assert not missing, "the booter asks for %s and driver/build.sh never sets it" % missing
     assert "--no-hbm-pm" in INSTALL, "the switch that drops the key is gone from the installer"
 
@@ -84,7 +89,7 @@ def test_only_the_two_masks_the_governor_writes_through_are_gated():
     assert gated == declared, [hex(a) for a in gated ^ declared]
     for name in ("fbpa_cfg_plm", "hbm_pll_plm"):
         addr = MASKS[name]["addr"].lower()
-        assert re.search(r"\{ %sU, 0xffffffffU, \"[A-Z_]+_PLM\" \}" % addr, PATCH, re.I), \
+        assert re.search(r"\{ %sU, 0xffffffffU, \"[A-Z_]+_PLM\"\s*[,\}]" % addr, PATCH, re.I), \
             "%s is gated but is not a row of the table the gate walks" % name
 
 
@@ -778,7 +783,7 @@ def test_the_keeper_refuses_to_poll_faster_than_the_box_survived():
     allowed = run("--interval", "0.4", "--faster-than-measured")
     assert "refusing to run: --interval" not in allowed.stderr, \
         "the named flag no longer names what it overrides"
-    assert int(str(yaml.safe_load((repo.ROOT / "common/constants.yaml").read_text())
+    assert int(str(yaml.safe_load((repo.ROOT / "common/constants.yaml").read_text(encoding="utf-8"))
                     ["unlocks"]["hbm_pm"]["keeper"]["interval_s"])) >= 1, \
         "the shipped interval itself is now faster than the rate the keeper refuses to run at"
 

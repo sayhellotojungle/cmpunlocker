@@ -5,7 +5,7 @@ MOD=cmp_no_bus_reset
 
 log() { echo "cmpunlocker-passthrough: $*"; }
 
-mapfile -t BDFS < <(lspci -Dn 2>/dev/null | awk '/10de:20c2|10de:2082/{print $1}')
+mapfile -t BDFS < <(lspci -Dn 2>/dev/null | awk '/10de:20c2|10de:2082|10de:20b5/{print $1}')
 if [[ ${#BDFS[@]} -eq 0 ]]; then
     log "no CMP 170HX present, nothing to arm"
     exit 0

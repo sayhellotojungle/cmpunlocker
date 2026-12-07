@@ -21,6 +21,10 @@ Measured on CMP 170HX with 64GB BAR1, RMForceStaticBar1=1 and RMPcieP2PType=1:
 Gates 1-3 pass; only the pre-registered mask fails. Skipping _kbusInitP2P_GM107
 when pcieP2PType is BAR1 leaves the mask clear so gate 4 passes.
 
+Applied only with --p2p=bar1. The patch is named for the mailbox pre-registration it
+skips, and it exists for the other route: on a mailbox build that pre-registration is the
+feature, and there is no reason to keep the peer mask clear.
+
 --- a/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c	2026-08-07 17:56:21.858119077 -0700
 +++ b/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c	2026-08-07 17:56:21.882126117 -0700
 @@ -298,11 +298,31 @@

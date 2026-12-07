@@ -1,0 +1,21 @@
+# /etc/systemd/system/cmp-hbm-watch.service -- written by tools/hbm-pm-setup.sh
+#
+# What this is for: the governor's own report is a file that only says something
+# when somebody reads it, and the two states that cost a card -- a halted card and
+# a card off the bus -- are ones a wattmeter and nvidia-smi both pass over.  This
+# reads /sys/kernel/cmp_hbm_pm/status once a minute and writes what it concluded.
+#
+# What it means when this is not running: nothing to the cards.  The governor keeps
+# governing; nobody has the incident record that would have explained a halt.
+#
+# @WATCHDIR@ is substituted rather than hard-coded because a log in /tmp describes
+# no incident: the lost card usually ends in a reboot, and /tmp does not survive it.
+[Unit]
+Description=cmpunlocker: report a halted or missing card governed by cmp_hbm_pm
+Documentation=file:///usr/local/share/doc/cmpunlocker/HBM-PM.md
+After=cmp-hbm-lease.service
+
+[Service]
+Type=oneshot
+Environment=CMP_HBM_WATCH_DIR=@WATCHDIR@
+ExecStart=/usr/local/sbin/cmp-hbm-watch.sh

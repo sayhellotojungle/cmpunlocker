@@ -1,6 +1,6 @@
 BAR1 P2P: make UVM register the peer through the coherent path, and point the four
 BAR1-P2P HAL methods in nvoc's func table at the GH100 implementations.  Applied only
-when --p2p is enabled; the fifth method, kbusGetBar1P2PDmaInfo, is the hook's.
+with --p2p=bar1; the fifth method, kbusGetBar1P2PDmaInfo, is the hook's.
 
 Three sites this set used to patch are dynfb hooks now, because a context diff cannot
 express them: each lands where the neighbouring line is something another release
@@ -71,29 +71,35 @@ diff --git a/src/nvidia/src/kernel/gpu/bif/kernel_bif.c b/src/nvidia/src/kernel/
 index 1ff7624..9c5c4f6 100644
 --- a/src/nvidia/src/kernel/gpu/bif/kernel_bif.c
 +++ b/src/nvidia/src/kernel/gpu/bif/kernel_bif.c
-@@ -1126,9 +1126,12 @@ _kbifInitRegistryOverrides
+@@ -1126,9 +1126,17 @@ _kbifInitRegistryOverrides
  )
  {
      NvU32 data32;
 +    NvU32 devId = pGpu->idInfo.PCIDeviceID >> 16;
-+    NvBool bCmp170hx = (devId == 0x20C2 || devId == 0x2082);
++    // 0x20C2 and 0x2082 are the two CMP SKUs.  0x20B5 is the same board with an
++    // A100 VBIOS: the same GA100, the same P2P block closed by the same fuses,
++    // and the device id the card reports after the reflash.
++    NvBool bUnlockSku = (devId == 0x20C2 || devId == 0x2082 ||
++                         devId == 0x20B5);
  
 -    // P2P Override
 -    pKernelBif->p2pOverride = BIF_P2P_NOT_OVERRIDEN;
-+    // P2P Override: on CMP 170HX/220HX default to both reads+writes enabled
-+    // so BAR1 P2P works out of the box (cmpunlocker P2P unlock)
-+    pKernelBif->p2pOverride = bCmp170hx ? 0x11 : BIF_P2P_NOT_OVERRIDEN;
++    // P2P Override: on a CMP 170HX (either SKU, or one carrying A100
++    // firmware) default to both reads+writes enabled, so BAR1 P2P works out
++    // of the box (cmpunlocker P2P unlock)
++    pKernelBif->p2pOverride = bUnlockSku ? 0x11 : BIF_P2P_NOT_OVERRIDEN;
      if (osReadRegistryDword(pGpu, NV_REG_STR_CL_FORCE_P2P, &data32) == NV_OK)
      {
          pKernelBif->p2pOverride = data32;
-@@ -1144,7 +1147,10 @@ _kbifInitRegistryOverrides
+@@ -1144,7 +1147,11 @@ _kbifInitRegistryOverrides
          pKernelBif->forceP2PType = data32;
      }
  
 -    pKernelBif->pcieP2PType = NV_REG_STR_RM_PCIEP2P_TYPE_DEFAULT;
-+    // cmpunlocker P2P: force BAR1 P2P as the default connection type on
-+    // CMP 170HX/220HX instead of NV_REG_STR_RM_PCIEP2P_TYPE_DEFAULT
-+    pKernelBif->pcieP2PType = bCmp170hx ? NV_REG_STR_RM_PCIEP2P_TYPE_BAR1
++    // cmpunlocker P2P: force BAR1 P2P as the default connection type on a
++    // CMP 170HX (either SKU, or one carrying A100 firmware) instead of
++    // NV_REG_STR_RM_PCIEP2P_TYPE_DEFAULT
++    pKernelBif->pcieP2PType = bUnlockSku ? NV_REG_STR_RM_PCIEP2P_TYPE_BAR1
 +                                         : NV_REG_STR_RM_PCIEP2P_TYPE_DEFAULT;
      if (osReadRegistryDword(pGpu, NV_REG_STR_RM_PCIEP2P_TYPE, &data32) == NV_OK)
      {

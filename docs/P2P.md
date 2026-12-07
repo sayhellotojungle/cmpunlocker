@@ -193,13 +193,19 @@ most a 64 GiB BAR1.
 
 ## The mailbox route (`--p2p=mailbox`)
 
-The BAR1 route needs an aperture at least as large as the framebuffer, and the card
-will not offer one past 64 GiB. The mailbox route moves the same bytes through
+The BAR1 route needs an aperture at least as large as the framebuffer, and under CMP
+firmware the card will not offer one past 64 GiB. The mailbox route moves the same bytes
+through
 RM's other PCIe P2P protocol, which addresses the peer through the `NV_P2P` block
 rather than through a mapping of its memory: `PCIE_P2P_WRITE_MAILBOX_SIZE` is 64 KiB
 per peer and `P2P_MAX_NUM_PEERS` is 8, so the whole thing lives in the first 512 KiB
 of BAR1 regardless of how much memory the card has. It is therefore the route that
-is left for a card on the 80 GiB layout. It is not the slower one on this hardware:
+is left for a card on the 80 GiB layout under CMP firmware, whose resizable-BAR table
+stops at 64 GiB. A card carrying an A100 VBIOS brings a table reaching 128 GiB - now
+measured on this bench, on both cards, where the BAR1 entry of the table reads
+`0x003ffc00` against the CMP's `0x001ffc00` - so that card does not need this route for
+capacity reasons, and the driver reads that ceiling from the card rather than assuming
+it (docs/A100.md). It is not the slower one on this hardware:
 the figure the source branch publishes, about 6.65 GB/s per direction, is a Gen2 x16
 link, and the same path on two 80 GiB cards at Gen4 x16 measured the best of a run of
 sustained copies at:
@@ -225,7 +231,8 @@ peer's window pinned at whatever its reset value was, every write lands in the s
 
 | Site | Implementation |
 | --- | --- |
-| `patches/p2p/0021-mailbox-trap31-plm.patch` | Writes `0xffffffff` to the trap's own `PRIV_LEVEL_MASK` (`0x0012277c`) through the SEC2 post-BL replay, by adding a thirteenth row to the table our own `sec2-postbl-plm-ss-cfg.patch` already programs. That replay is the only context that can write this mask: at level 0, the privilege level the mask itself is checked against, nothing can. Gated on `CMPEnableP2PMailbox`, so the twelve other rows and every other build are untouched. |
+| `patches/p2p/0021-mailbox-trap31-plm.patch` | Writes `0xffffffff` to the trap's own `PRIV_LEVEL_MASK` (`0x0012277c`) through the SEC2 post-BL replay, by adding a row to the table that `sec2-postbl-plm-ss-cfg.patch` already programs, plus a second row for the `NV_P2P` block's own privilege mask (`0x0013affc`) that only a card presenting itself as an A100 is given (docs/A100.md). That replay is the only context that can write this mask: at level 0, the privilege level the mask itself is checked against, nothing can. Gated on `CMPEnableP2PMailbox`, so the other rows of that table, and every build
+without the key, are untouched. |
 | `patches/p2p/0020-mailbox-trap31.patch` | Arms PRI decode trap 31 around the peer-link path on both GPUs and restores it afterwards: `MATCH` `0x0012247c` = `0x00139000` (the first `NV_P2P` register), `MASK` `0x001224fc` = `0xfc000fff` (bits 31:26 and 11:0 compared), `DATA1` `0x0012257c` = `0xc0000000`, `DATA2` `0x001225fc`, `ACTION` `0x0012267c` = `0x100000` (re-stamp privilege, do not deny), `CFG` `0x001226fc` = `0x1c010`. Armed means any PRI access inside the `NV_P2P` block is served at elevated privilege, which is what lets the GSP's mailbox-tag writes through. Restoring writes `ACTION` back to 0 first, so no window can open over a half-restored payload. |
 | `dynfb/hooks/p2p_caps_mailbox.c` | The capability override, with a guard: it asks for support only if `0x0012277c` actually reads back `0xffffffff`. |
 
@@ -237,6 +244,21 @@ traps have to be in place while the mailbox tags are written. The one hook the t
 routes share, `p2p_resizable_bar.c`, comes along for the same reason it is in that
 branch: RM allocates the mailbox window out of BAR1 and the resize is what makes
 RM's idea of the aperture match the bus address the pair ends up using.
+
+One accounting detail belongs to BAR1 even though the route does not map through it.  RM reserves
+the bottom of BAR1 for the write mailboxes and starts the statically mapped framebuffer above
+them, aligned up to the largest page size a BAR1 mapping can take, which is 512 MiB: the 512 KiB
+of mailboxes is therefore charged at 512 MiB (`kern_bus_gm107.c`'s `bar1Offset`, and the matching
+padding term in `kbusIsStaticBar1Supported_TU102`).  On a card with 128 GiB of BAR1 that is
+invisible.  On a card whose framebuffer is within half a gigabyte of its BAR1 it is the whole
+difference between a static window and none, which is why `patches/p2p/0022-mailbox-bar1-align-2m.patch`
+aligns the window to 2 MiB on the three ids this driver unlocks: 2 MiB is `RM_PAGE_SIZE_HUGE`, the
+page size `kbusEnableStaticBar1Mapping_TU102` builds the static mapping out of anyway, so what is
+given up is only the option of a 512 MiB-page mapping through the *dynamic* half of BAR1, which
+nothing on this card asks for.  A mailbox build is the only build that carries the patch, because
+the padding is the mailboxes': with no mailbox and no console the stock expression aligns zero,
+and zero is aligned at any granularity.
+
 
 The guard in the caps hook exists because of what the unguarded version did on a
 g250 CMP 170HX. Its `0x0012277c` came out of the booter as `0xFFFFFF8F`, so the trap
@@ -412,7 +434,7 @@ After a cold boot, check every CMP GPU, then inspect capability reports:
 ```bash
 sudo ./verify.sh
 lspci -tv
-for bdf in $(lspci -Dn | awk '/10de:20c2|10de:2082/{print $1}'); do
+for bdf in $(lspci -Dn | awk '/10de:20c2|10de:2082|10de:20b5/{print $1}'); do
     sudo lspci -vv -s "$bdf" | sed -n '/Region 1:/p'
 done
 nvidia-smi topo -p2p r
@@ -475,21 +497,22 @@ what the checked copy needs.
 The feature is two patch sets plus four hooks placed by `driver/dynfb/apply.py`,
 each applied only for the route that asks for it, after the original `0.4` patch
 sequence. `--p2p=bar1` takes the first three patches and three of the hooks;
-`--p2p=mailbox` takes the last two patches, the guarded caps hook and the
+`--p2p=mailbox` takes the last three patches, the guarded caps hook and the
 resizable-BAR default. No build takes both, and `tests/test_patches.py` asserts the
 two patch lists share nothing.
 
 | Site | Implementation |
 | --- | --- |
-| `dynfb/hooks/p2p_caps.c` (bar1) | Inline port of `cmpUnlockForceP2PCaps`: overrides the GSP read/write caps for PCI device IDs `20c2` and `2082`, spliced after the two `pcieP2P*Caps` assignments in `gpu.c`. No dependency on the other branch's unlock C file. |
+| `dynfb/hooks/p2p_caps.c` (bar1) | Inline port of `cmpUnlockForceP2PCaps`: overrides the GSP read/write caps for the three PCI device ids this driver unlocks (`20c2`, `2082` and the A100 firmware face, `20b5`), spliced after the two `pcieP2P*Caps` assignments in `gpu.c`. No dependency on the other branch's unlock C file. |
 | `dynfb/hooks/p2p_caps_mailbox.c` (mailbox) | The same splice point, guarded: it reads the trap's privilege mask and leaves the GSP's own answer alone unless that mask really covers the `NV_P2P` block, so a card whose trap cannot be armed reports unsupported instead of OK. Gated on `CMPEnableP2PMailbox`. |
 | `dynfb/hooks/p2p_resizable_bar.c` (both) | REBAR default on, by replacing the `__NV_ENABLE_RESIZABLE_BAR` registry default rather than carrying context around it. |
 | `dynfb/hooks/p2p_bar1dma.c` (bar1) | The generated func table's default `kbusGetBar1P2PDmaInfo` points at `_GH100`; replaces that one line in `g_kern_bus_nvoc.c`. |
 | `0011-p2p-bar1.patch` (bar1) | Original BAR1 HAL selection, create/remove mapping branches, CMP BIF defaults, BAR1 bus-address propagation, peer PTE/physical address rewrites, UVM coherency handling and IOVAS teardown changes. |
 | `0013-skip-mailbox-peer-preinit.patch` (bar1) | Skip mailbox peer pre-registration when BAR1 P2P is selected, leaving peer masks clear. |
 | `0015-bar1p2p-readcap-override.patch` (bar1) | CMP host-system read-cap override, rebased onto source without debug instrumentation. No dependency on the disabled `0014` patch. |
-| `0020-mailbox-trap31.patch` (mailbox) | Arms PRI decode trap 31 over the `NV_P2P` block on both GPUs around the two RM mailbox-setup calls, and restores it afterwards; CMP device ids only. The values are measured, not documented (see "The mailbox route"). |
-| `0021-mailbox-trap31-plm.patch` (mailbox) | Adds that trap's privilege mask to the SEC2 post-BL table our own `sec2-postbl-plm-ss-cfg.patch` writes, behind that patch's signature guard, and skips the row unless `CMPEnableP2PMailbox` is set. Without it the booter leaves the mask at `0xFFFFFF8F` and the trap cannot cover the block. |
+| `0020-mailbox-trap31.patch` (mailbox) | Arms PRI decode trap 31 over the `NV_P2P` block on both GPUs around the two RM mailbox-setup calls, and restores it afterwards; the three device ids this driver unlocks, because the fuses that deny the block are the die's. The values are measured, not documented (see "The mailbox route"). |
+| `0022-mailbox-bar1-align-2m.patch` (mailbox) | Aligns the statically mapped framebuffer to 2 MiB above the write mailboxes on those same three ids, instead of the 512 MiB RM uses so that a 512 MiB-page dynamic BAR1 mapping stays possible; see "The mailbox route". |
+| `0021-mailbox-trap31-plm.patch` (mailbox) | Adds that trap's privilege mask to the SEC2 post-BL table written by `sec2-postbl-plm-ss-cfg.patch`, behind that patch's signature guard, and skips the row unless `CMPEnableP2PMailbox` is set. Without it the booter leaves the mask at `0xFFFFFF8F` and the trap cannot cover the block. |
 
 Three of these are hooks rather than hunks because the surrounding lines differ
 between driver releases: 615.x added one field assignment below the caps

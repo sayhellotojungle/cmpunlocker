@@ -7,7 +7,7 @@ Applied only with --p2p=mailbox; see docs/P2P.md.
 
 --- a/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm200.c
 +++ b/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm200.c
-@@ -37,6 +37,156 @@
+@@ -37,6 +37,158 @@
      ((PCIE_P2P_WRITE_MAILBOX_SIZE << DRF_SIZE(NV_P2P_WMBOX_ADDR_ADDR)) - \
       PCIE_P2P_WRITE_MAILBOX_SIZE)
  
@@ -64,17 +64,19 @@ Applied only with --p2p=mailbox; see docs/P2P.md.
 +} CMP_P2P_TRAP;
 +
 +static NvBool
-+_cmpIsCmpSku_GM200
++_cmpNeedsP2PTrap_GM200
 +(
 +    OBJGPU *pGpu
 +)
 +{
 +    NvU32 devId = pGpu->idInfo.PCIDeviceID >> 16;
 +
-+    // 0x20C2 is the 8 GB SKU with the hidden FBP pair, 0x2082 the 10 GB SKU.
-+    // No other part this driver reaches needs the trap, and none of them would
-+    // tolerate having someone else's PRI trap rewritten under it.
-+    return (devId == 0x20C2U) || (devId == 0x2082U);
++    // 0x20C2 is the 8 GB SKU with the hidden FBP pair, 0x2082 the 10 GB SKU and
++    // 0x20B5 the same board with an A100 VBIOS.  The fuses that deny GSP-RM the
++    // NV_P2P block belong to the die, so the firmware does not change the answer.
++    // No other device this driver reaches requires the trap, and rewriting the
++    // PRI trap of another device would not be tolerated by that device.
++    return (devId == 0x20C2U) || (devId == 0x2082U) || (devId == 0x20B5U);
 +}
 +
 +static void
@@ -111,7 +113,7 @@ Applied only with --p2p=mailbox; see docs/P2P.md.
 +
 +    pState->valid = NV_FALSE;
 +
-+    if (!_cmpIsCmpSku_GM200(pGpu))
++    if (!_cmpNeedsP2PTrap_GM200(pGpu))
 +        return;
 +
 +    plm = GPU_REG_RD32(pGpu, CMP_TRAP31_PLM_REG);

@@ -2836,8 +2836,27 @@ static ssize_t lease_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 static struct kobj_attribute lease_attr = __ATTR_WO(lease);
 
+/* The two CMP SKUs, and a CMP carrying an A100 80GB PCIe VBIOS, which reports
+ * 0x20b5.  The premise this feature rests on is the same behind all three ids: one
+ * performance level, one memory PLL, and an HBM that has nothing to do while
+ * nothing is reading the framebuffer.  What differs is the clock the card is held
+ * at when it is busy, and that is read off the card rather than assumed, so the
+ * idle target is checked against it before a card is ever taken down.  A genuine
+ * A100 80GB PCIe reports this id too and is treated the same way. */
+/* The third id is the one this governor has not been measured on, so it is the one
+ * that can be excluded from /etc/modprobe.d.  A card that does not return from the
+ * idle PLL requires a response shorter than an uninstall.  The driver requests the
+ * masks in either case; this option decides only whether the governor acts on them.
+ * A genuine A100 80GB PCIe has the same id and is excluded by the same option.
+ */
+static bool govern_a100 = true;
+module_param(govern_a100, bool, 0444);
+MODULE_PARM_DESC(govern_a100, "govern 0x20b5 cards as well as the CMP SKUs (default: 1)");
+
 static bool supported(u16 device)
 {
+	if (device == 0x20b5)
+		return govern_a100;
 	return device == 0x20c2 || device == 0x2082;
 }
 

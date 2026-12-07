@@ -19,6 +19,12 @@ ENABLE_GEN4="${CMPUNLOCKER_EXPERIMENTAL_GEN4:-1}"
 # through, and dropping the key alone (no rebuild) is enough to leave a card alone,
 # because the governor reports "refresh access closed" and stays out.
 ENABLE_HBM_PM="${CMPUNLOCKER_HBM_PM:-1}"
+# Asks the A100 face for its Booter transactions; off until measured on the box.
+ENABLE_A100_BOOTER="${CMPUNLOCKER_A100_BOOTER:-0}"
+# The ECC writes are the part of the A100 experiment that changes what the memory
+# controller thinks the layout is, so it has its own key: turning it off (no
+# rebuild) leaves the masks, the selectors and the memory clocks it already bought.
+ENABLE_A100_ECC="${CMPUNLOCKER_A100_ECC:-0}"
 PATCH_DIR="${SCRIPT_DIR}/patches"
 BUILD_ROOT="${CMPUNLOCKER_BUILD_DIR:-${SCRIPT_DIR}/.build}"
 SRC_NAME="open-gpu-kernel-modules-${VERSION}"
@@ -140,6 +146,7 @@ P2P_BAR1_PATCH_ORDER=(
 P2P_MAILBOX_PATCH_ORDER=(
     p2p/0020-mailbox-trap31.patch
     p2p/0021-mailbox-trap31-plm.patch
+    p2p/0022-mailbox-bar1-align-2m.patch
 )
 P2P_PATCH_ORDER=()
 case "${P2P_MODE}" in
@@ -150,6 +157,9 @@ case "${P2P_MODE}" in
     mailbox)
         P2P_PATCH_ORDER=("${P2P_MAILBOX_PATCH_ORDER[@]}")
         info "GPU-to-GPU mailbox P2P enabled (needs no large BAR1; verify real transfers)"
+        # p2p/0022 says so on the card too, in kbusInitBar1's own words; this is the
+        # place a person reading the build log looks at first.
+        info "mailbox P2P: the write mailboxes cost BAR1 2 MiB of alignment, not 512 MiB"
         ;;
     *)
         info "GPU-to-GPU P2P overrides disabled"
@@ -194,6 +204,7 @@ PROFILE="${CMPUNLOCKER_CARD_PROFILE:-8gb}"
 case "${PROFILE}" in
     8GB) PROFILE="8gb" ;;
     10GB) PROFILE="10gb" ;;
+    A100) PROFILE="a100" ;;
     MIXED) PROFILE="mixed" ;;
 esac
 
@@ -202,7 +213,7 @@ CONSTANTS="${SCRIPT_DIR}/../common/constants.yaml"
 CONSTANTS_ENV="$(python3 "${SCRIPT_DIR}/../tools/read-constants.py" "${CONSTANTS}" "${PATCH_DIR}" "${SCRIPT_DIR}/build.sh" "${PROFILE}")" || die "common/constants.yaml rejected (see error above)"
 eval "${CONSTANTS_ENV}"
 
-BUILD_STAMP="${VERSION}:${KVER}:${PROFILE}:p2p=${P2P_MODE}:experimental80g=${ENABLE_80G}:hbmpm=${ENABLE_HBM_PM}:${PATCH_HASH}:$(sha256sum "${SCRIPT_DIR}/build.sh" | cut -d' ' -f1)"
+BUILD_STAMP="${VERSION}:${KVER}:${PROFILE}:p2p=${P2P_MODE}:experimental80g=${ENABLE_80G}:hbmpm=${ENABLE_HBM_PM}:a100ecc=${ENABLE_A100_ECC}:${PATCH_HASH}:$(sha256sum "${SCRIPT_DIR}/build.sh" | cut -d' ' -f1)"
 
 mkdir -p "${BUILD_ROOT}"
 
@@ -281,7 +292,10 @@ PY
 
     info "Applying memory profile ${PROFILE} (${UNLOCK_LABEL} geometry)..."
     if [[ "${SKIP_GEOMETRY_REWRITE}" -eq 1 ]]; then
-        info "mixed profile: runtime device-id geometry (no build-time CFG1/LMR rewrite)"
+        # Two profiles get here: mixed, because one build cannot rewrite one table for two
+        # layouts, and a100, because the card that carries it declares the layout the
+        # rewrite would have written (docs/A100.md).
+        info "${PROFILE} profile: runtime device-id geometry (no build-time CFG1/LMR rewrite)"
     else
         python3 - "${GSP_C}" "${CFG1}" "${LMR}" "${FB_BYTES}" "${UNLOCK_LABEL}" <<'PY'
 import pathlib, re, sys
@@ -456,6 +470,12 @@ if [[ "${ENABLE_HBM_PM}" -eq 1 ]]; then
     # stay closed.  Same shape as CMPEnable80G above: one line in this file turns
     # the feature off on a running box, with no rebuild.
     REGISTRY_DWORDS+=";CMPEnableHbmPm=1"
+fi
+if [[ "${ENABLE_A100_BOOTER}" -eq 1 ]]; then
+    REGISTRY_DWORDS+=";CMPA100Booter=1"
+    if [[ "${ENABLE_A100_ECC}" -eq 1 ]]; then
+        REGISTRY_DWORDS+=";CMPA100Ecc=1"
+    fi
 fi
 case "${P2P_MODE}" in
     bar1)

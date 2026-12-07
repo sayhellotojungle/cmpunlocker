@@ -67,7 +67,7 @@ module_blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm,nvidia_peermem,nvid
 
 安装前把当前 `updates/cmpunlocker/`、两份 cmp modprobe 配置及 initrd
 复制到带时间戳的恢复目录。旧 `/root/cmpunlocker.pre-dynamic.tgz` 仅凭文件名
-不能认定含可用旧模块。安装器曾移除 DKMS，不能靠改名模块目录假装完成回退。
+不能认定含可用旧模块。安装器曾移除 DKMS，模块目录改名不能视为回退已经完成。
 
 恢复构建保持宿主用户态匹配的 610.57.04 和原内核，并且不带宽布局（`--no-80g`，等价的
 旧写法是 `CMPUNLOCKER_EXPERIMENTAL_80G=0`）。恢复构建一般也不带 P2P：`--p2p` 会把
@@ -84,7 +84,7 @@ sudo env CMPUNLOCKER_DRIVER_VERSION=610.57.04 ./install.sh --no-80g --no-gen4 --
 
 ## Gen4
 
-参考踩坑文档 §5：LINK_CONFIG_0[19:18] 为反向编码 0/1/2/3=Gen4/3/2/1，而
+参考故障记录 §5：LINK_CONFIG_0[19:18] 为反向编码 0/1/2/3=Gen4/3/2/1，而
 `LNKCTL2` 与 `PL_LINK_RATE[19:16]` 是正向 1..4；已记录的成功流程是先 Gen3，再
 E1，最后 Gen4，不能从 Gen2 直接重训 Gen4。禁止用户态 mmap 写 XP 寄存器。
 文档 §5.3 说 RM(4) 在 0xF 下可成功，§5.4 又说 RM(4) 永远 0x56，记录冲突，
@@ -99,9 +99,9 @@ CMP SKU 的身份认知，驱动改 `LnkCap` 无效。ECC 计数被补丁清零�
 
 **每一级台阶都向链路两端索取，并在两端确认。** `nv_cmp170hx_retrain_gen2()` 在
 本序列前两行把上游口 `LNKCTL2` 目标速率写成 Gen2，本卡单方面抬到 Gen3 并不等于链路
-抬到 Gen3：Phase A 之后会用一次「两端同时抬到 Gen3」的重训把这一台阶踩实，双端
-`LnkSta` 都读到 8 GT/s 才继续，并留 250ms 让链路静置，再把 E1 块写进一个真的在
-8 GT/s 跑的 PHY。E1 块本身可能把链路踢下 Recovery，所以写完还会再确认一次，掉了就
+抬到 Gen3：Phase A 之后会用一次「两端同时抬到 Gen3」的重训确认这一级已经稳定，双端
+`LnkSta` 都读到 8 GT/s 才继续，并留 250ms 让链路静置，再把 E1 块写进一个实际运行在
+8 GT/s 的 PHY。E1 块本身可能把链路踢下 Recovery，所以写完还会再确认一次，掉了就
 重新补这一台阶，再抬目标代际。上游口自己的速度向量也读出来打进日志：卡能请求多高与
 板子给多高是两件事，日志要能区分是哪一端封顶。
 
@@ -128,7 +128,7 @@ CMP SKU 的身份认知，驱动改 `LnkCap` 无效。ECC 计数被补丁清零�
 不将已稳定训练的 8 GT/s 降回 5 GT/s。台架 2026-11-18 两次冷启动均达到最高档
 （`link trained (LnkSta=0x1104)`，上游桥 `0x2104`），Gen3 一档为回退路径，本机未触发。
 Phase A 在向两端索取 Gen3 之前先清掉 booter 写的 Gen2 速率覆盖（`XVE_OVR`，BAR0
-`0x8872c`），且不论 LTSSM 是否被捕捉到 idle 都清：该寄存器为 `0x6` 时 PHY 被钉在 5 GT/s，
+`0x8872c`），且不论 LTSSM 是否被捕捉到 idle 都清：该寄存器为 `0x6` 时 PHY 被限制在 5 GT/s，
 两端 `LNKCTL2` 怎么写都会被拒，重走阶梯也不改变结果。`start` 与 `Gen3 rung not held` 两行
 都带它的值，用来把「PHY 仍被覆盖」与「板子带不动 8 GT/s」分开。
 `verify.sh` 的判据为 Gen2 下限、高于下限的代际按实测报告，因此 Gen3 与 Gen4 均判为通过；
@@ -144,20 +144,20 @@ Phase A 在向两端索取 Gen3 之前先清掉 booter 写的 Gen2 速率覆盖�
 一个载荷里，且边沿重新武装必须排在 E1 重放之前。
 
 时序代价要算清楚，因为这段跑在驱动 init 里、持着 RM 的 API 锁：双端已在目标代际直接返回
-（热重启或 BIOS 自己训练到位的机器不付任何代价）；需要走阶梯时，等 Gen3 的预算是 600ms
+（热重启或由 BIOS 自行训练到位的机器不增加任何启动耗时）；需要走阶梯时，等 Gen3 的预算是 600ms
 （Gen3 无均衡握手），等目标代际的预算是 2s（16 GT/s 要走完均衡各阶段），中间还有 250ms
 静置与 100ms 落位。成功一趟约 0.5 秒，拒绝的链路每趟最多约 3 秒，`cmp_pcie_retries` 的
-上限就是把最坏情况钉在这里。踩过某一级又被更高一级拒绝的机器再多付一次收口重训，预算同
-Gen3 的 600ms：这 600ms 买回来的是 Gen3 链路，而不是把卡丢回 Gen2。
+上限就是把最坏情况固定在这里。曾在某一级失败又被更高一级拒绝的机器再多执行一次收口重训，预算同
+Gen3 的 600ms：这 600ms 的结果是链路保持 Gen3，而不是退回 Gen2。
 
 ### 为什么台阶必须两端同时抬（AMD root port）
 
 台架的卡挂在 PEX880xx 交换芯片下游口，那种口对「只有卡单方面改速率字段」的重训不敏感，
 所以单边版本的 Phase A 在台架两次冷启动都能收口在 Gen4。EPYC 服务器（卡 `41:00.0`，
 上游 `40:03.1` AMD root port，驱动 615.71.09）不掩盖这件事：root port 遵守写进它
-`LNKCTL2` 的目标速率，而前一步 Gen2 重训刚把它钉在 Gen2，于是链路停在 5 GT/s，E1 重放
+`LNKCTL2` 的目标速率，而前一步 Gen2 重训刚将其限制为 Gen2，于是链路停在 5 GT/s，E1 重放
 打在还没离开 5 GT/s 的 PHY 上，Phase C 的 5→16 GT/s 直跳按已知规律失败，本次开机被
-`nv_cmp170hx_retrain_gen2()` 钉回 Gen2。当时现场是用一个 companion unit 补救：先带
+`nv_cmp170hx_retrain_gen2()` 重训回 Gen2。当时现场是用一个 companion unit 补救：先带
 `cmp_pcie_gen=3` 与每卡 `RMPcieLinkSpeed=0x5` 重载一次驱动，双端确认 8 GT/s 后再按原
 配置重载一次，40 秒左右双端 16 GT/s。它真正提供的是「Gen4 那一趟从已收口的 8 GT/s
 起步」，而不是重载本身——两端同时抬的 Gen3 台阶就是把这一件事搬回驱动里，companion
@@ -178,7 +178,7 @@ unit 不再必需（留着也无害：卡已在 Gen4 时它会直接退出）。
    的文件：modprobe 按字典序读取，后一个整串顶掉前一个（vGPU 那一版留下的
    `cmpunlocker-vgpu.conf` 也是这样顶掉的，安装时会删）。
 3. `RmForceEnableGen2=1`：下限不是上限（含义见 `docs/P2P.md`），它只让被平台规避措施关掉的
-   Gen2 重新可用；钉住这张卡 Gen2 的是 `pcie-gen2.patch` 与 `nv_cmp170hx_retrain_gen2()`
+   Gen2 重新可用；将这张卡限制在 Gen2 的是 `pcie-gen2.patch` 与 `nv_cmp170hx_retrain_gen2()`
    的寄存器写入（`LINK_CONFIG_0`、`PL_LINK_RATE`、`XVE_OVR`）。
 4. `NVreg_EnablePCIeGen3=1` 会让驱动把 `RMPcieLinkSpeed` 改写成 `0x4`（只开 Gen3）。它与
    `RegistryDwords` 的回显都在 `/proc/driver/nvidia/params`，判「键到底生效没有」以那里为准。
@@ -190,7 +190,7 @@ unit 不再必需（留着也无害：卡已在 Gen4 时它会直接退出）。
 
 总开关默认打开（写 `cmp_pcie_gen=0`，并把 `RMPcieLinkSpeed` 写成 `0x15`，即 Gen2/Gen3/Gen4
 各自字段 ENABLE），
-`--no-gen4`（等同 `CMPUNLOCKER_EXPERIMENTAL_GEN4=0`）才是把每张卡钉在 Gen2，与本特性
+`--no-gen4`（等同 `CMPUNLOCKER_EXPERIMENTAL_GEN4=0`）才是将每张卡限制在 Gen2，与本特性
 加入前一致。上机要看的是 `dmesg` 里的 `CMP Gen4: link trained (LnkSta=0x1104)`、
 `CMP Gen3: settled (LnkSta=0x1103)` 与 `falling back to Gen2`，以及 `lspci -vv` 的
 `LnkSta`：`nvidia-smi` 的 `pcie.link.gen.max` 只是 GSP 的身份认知（放开这个键后它

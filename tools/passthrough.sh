@@ -45,7 +45,7 @@ check_is_cmp() {
     [[ -e "/sys/bus/pci/devices/${bdf}" ]] || die "no such PCI device: ${bdf}"
     vd="$(cat "/sys/bus/pci/devices/${bdf}/vendor" 2>/dev/null):$(cat "/sys/bus/pci/devices/${bdf}/device" 2>/dev/null)"
     case "${vd}" in
-        0x10de:0x20c2|0x10de:0x2082) ;;
+        0x10de:0x20c2|0x10de:0x2082|0x10de:0x20b5) ;;
         *) die "${bdf} is not a CMP 170HX (${vd})" ;;
     esac
 }
@@ -200,7 +200,7 @@ case "${ACTION}" in
         ;;
     status)
         if [[ $# -eq 0 ]]; then
-            mapfile -t set_devs < <(lspci -Dn 2>/dev/null | awk '/10de:20c2|10de:2082/{print $1}')
+            mapfile -t set_devs < <(lspci -Dn 2>/dev/null | awk '/10de:20c2|10de:2082|10de:20b5/{print $1}')
             [[ ${#set_devs[@]} -gt 0 ]] || die "no CMP 170HX found"
             do_status "${set_devs[@]}"
         else

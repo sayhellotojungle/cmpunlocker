@@ -12,15 +12,13 @@ what driver/build.sh writes for --p2p=mailbox, so a plain install never asks the
 booter to open it.  Applied only with --p2p=mailbox.
 --- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
 +++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
-@@ -4889,6 +4889,7 @@
-             { 0x0000c848U, 0xffffffffU, "PJTAG_SEC_PLM" },
-             { 0x009a0168U, 0xffffffffU, "FBPA_CFG_PLM" },
-             { 0x009a3c7cU, 0xffffffffU, "HBMPLL_PLM" },
-+            { 0x0012277cU, 0xffffffffU, "TRAP31_PLM" },
+@@ -4889,3 +4889,5 @@
++            { 0x0012277cU, 0xffffffffU, "TRAP31_PLM", 0, 0 },
++            { 0x0013affcU, 0xffffffffU, "P2P_BLK", 1 },
          };
  
          NvU32 wpr2Lo = GPU_REG_RD32(pGpu, 0x001fa824U);
-@@ -4922,6 +4923,28 @@
+@@ -4922,6 +4923,52 @@
                      continue;
                  }
              }
@@ -30,9 +28,12 @@ booter to open it.  Applied only with --p2p=mailbox.
 +             * the NV_P2P block (p2p/0020-mailbox-trap31.patch), and its own
 +             * mask is one of the rows a card can live without.  It is opened
 +             * for that feature alone, so a plain install never asks the
-+             * booter to touch it.
++             * booter to touch it.  The block's own mask below belongs to the
++             * same feature and is gated the same way, which keeps "drop the
++             * key from the modprobe file" a complete answer.
 +             */
-+            if (plmTable[plmIdx].addr == 0x0012277cU)
++            if ((plmTable[plmIdx].addr == 0x0012277cU) ||
++                (plmTable[plmIdx].addr == 0x0013affcU))
 +            {
 +                NvU32 cmpP2PMailbox = 0;
 +
@@ -41,11 +42,32 @@ booter to open it.  Applied only with --p2p=mailbox.
 +                if (cmpP2PMailbox != 1)
 +                {
 +                    NV_PRINTF(LEVEL_ERROR,
-+                              "SEC2_DEBUG: TRAP31_PLM left closed "
-+                              "(CMPEnableP2PMailbox not set)\n");
++                              "SEC2_DEBUG: %s left closed "
++                              "(CMPEnableP2PMailbox not set)\n",
++                              plmTable[plmIdx].name);
 +                    continue;
 +                }
 +            }
++
++            /*
++             * NV_P2P's own privilege mask is opened for a card that presents
++             * itself as an A100 and for that card alone.  On the CMP SKUs the
++             * mailbox reaches the block through the decode trap, which re-stamps
++             * the access for the window of one RPC and leaves the mask as the
++             * firmware set it; those two cards have been measured moving bytes
++             * that way, and widening a mask they do not need is a change to a
++             * path that is already verified.  A card running A100 firmware is
++             * that firmware's to bring up, and the recipe this port was checked
++             * against opens the mask there.
++             */
++            if ((plmTable[plmIdx].addr == 0x0013affcU) &&
++                _kgspSec2PostblTimingIsCmpSku(pGpu))
++            {
++                NV_PRINTF(LEVEL_ERROR,
++                          "SEC2_DEBUG: P2P_BLK left as its own firmware set it "
++                          "(this SKU reaches the block through the decode trap)\n");
++                continue;
++            }
  
              NvBool opened = NV_FALSE;
-             for (attempt = 0; attempt < 2 && !opened; attempt++)
+             for (attempt = 0; attempt < maxAttempt && !opened; attempt++)

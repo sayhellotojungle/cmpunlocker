@@ -25,9 +25,16 @@
  * partition count on its own: a 10 GB SKU reports ten partitions with nothing
  * left to unlock, so the wide layout is offered to the 8 GB SKU only.  See
  * docs/CMP170HX-FUSE-DATA.zh-CN.md for the measurements behind this.
+ *
+ * A third id reaches this file: a CMP 170HX reflashed with an A100 80 GB PCIe
+ * VBIOS reports 0x20b5 and reads back ten partitions of eight GiB on its own,
+ * which is the layout the burn test would otherwise be asked to produce.  It is
+ * never a burn signal, because the wide layout is not this driver's to ask for
+ * on a card that already declares it; see docs/A100.md.
  */
 #define CMP_DYN_8GB_DEV_ID       0x20C2U   /* the SKU with a hidden FBP pair      */
 #define CMP_DYN_10GB_DEV_ID      0x2082U   /* ten partitions, nothing to unlock   */
+#define CMP_DYN_A100_DEV_ID      0x20B5U   /* declares its own layout; BAR1 only  */
 #define CMP_DYN_CFG1_ADDR        0x009a0204U
 #define CMP_DYN_LMR_ADDR         0x00100ce0U
 #define CMP_DYN_LMR_PART_SHIFT   7U
@@ -190,7 +197,7 @@ _kgspCmpDynGeomEval(OBJGPU *pGpu)
         // that cannot boot wide does not try again on every init.  Without the key the
         // card keeps the geometry it is known to boot from, which is why backing a
         // single machine out can be a modprobe-config edit rather than a driver rebuild
-        // — as long as the build left the path compiled in, which it does unless it was
+        // -- as long as the build left the path compiled in, which it does unless it was
         // installed with --no-80g.
         if ((osReadRegistryDword(pGpu, CMP_DYN_REG_ENABLE_80G, &value) != NV_OK) ||
             (value == 0U))
@@ -401,6 +408,89 @@ _kgspCmpDynNameIs(const char *pA, const char *pB)
     return NV_FALSE;
 }
 
+// How large a BAR1 the card can be made to decode, read from the card.  The
+// resizable-BAR table is PCIe config space, and the card mirrors config space behind
+// BAR0 at a fixed displacement: the same window bar1-resize's unlock pair writes
+// through, and the same one tools/cmpcap.c reads from userspace.  It is the only
+// source for this number here, because the host's own copy of the BAR sizes is filled
+// by a control that is answered by GSP-RM, and GSP-RM is what this decision is about
+// to hand a BAR1 or not.
+//
+// An entry of that table is a pair of dwords: the bitmap of sizes, where bit b is a
+// BAR of 2^(b+16) bytes, and the control, whose low three bits name the BAR the entry
+// belongs to.  Both tables seen on this board put BAR1's pair third and fourth dword
+// of the capability, at +0x0c and +0x10, and both name BAR1 in the control, which is
+// how the pair is found without assuming either card's capability offset.
+#define CMP_DYN_XVE_CONFIG        0x0088000U   // config space, mirrored behind BAR0
+#define CMP_DYN_XVE_CAP_START     0x0000100U   // where the extended chain starts
+#define CMP_DYN_XVE_CAP_REBAR     0x0015U
+#define CMP_DYN_XVE_CAP_ID_MASK   0x0000ffffU
+#define CMP_DYN_XVE_CAP_NEXT_SHIFT 20U
+#define CMP_DYN_XVE_CAP_NEXT_MASK 0x0fffU
+#define CMP_DYN_XVE_BAR1          1U
+#define CMP_DYN_XVE_BAR1_ENTRIES  4U           // BAR0, BAR1 and BAR3, one entry to spare
+#define CMP_DYN_XVE_HOPS          64U          // a chain walk with an end
+#define CMP_DYN_XVE_SIZE_SHIFT    16U          // bitmap bit b is 2^(b+16) bytes
+
+// 0 answers for a card whose mirror did not answer, which leaves the caller holding
+// the limit a CMP board was measured to offer, the same rule as before the table was
+// read.  Nothing here writes: the table itself has been measured read-only through
+// both write paths, and this is a read.
+static NvU64
+_kgspCmpDynBar1MaxBytes(OBJGPU *pGpu)
+{
+    NvU32 pos   = CMP_DYN_XVE_CAP_START;
+    NvU32 hops  = 0;
+
+    while ((pos >= CMP_DYN_XVE_CAP_START) && (pos < 0x1000U) && (hops < CMP_DYN_XVE_HOPS))
+    {
+        NvU32 hdr  = GPU_REG_RD32(pGpu, CMP_DYN_XVE_CONFIG + pos);
+        NvU32 i;
+
+        hops++;
+
+        if ((hdr == 0U) || (hdr == 0xffffffffU))
+        {
+            break;
+        }
+
+        if ((hdr & CMP_DYN_XVE_CAP_ID_MASK) == CMP_DYN_XVE_CAP_REBAR)
+        {
+            for (i = 0; i < CMP_DYN_XVE_BAR1_ENTRIES; i++)
+            {
+                NvU32 sizes  = GPU_REG_RD32(pGpu, CMP_DYN_XVE_CONFIG + pos + 0x04U + i * 8U);
+                NvU32 ctl    = GPU_REG_RD32(pGpu, CMP_DYN_XVE_CONFIG + pos + 0x08U + i * 8U);
+                NvU32 bit;
+
+                if (((ctl & 0x7U) != CMP_DYN_XVE_BAR1) || (sizes == 0U))
+                {
+                    continue;
+                }
+
+                // The top of the card's own list, not the top of ours: a bitmap with
+                // bit 21 set decodes a 128 GiB BAR1, one whose top is bit 20 does not.
+                for (bit = 31U; ; bit--)
+                {
+                    if ((sizes & (1U << bit)) != 0U)
+                    {
+                        return 1ULL << (bit + CMP_DYN_XVE_SIZE_SHIFT);
+                    }
+                    if (bit == 0U)
+                    {
+                        break;
+                    }
+                }
+                break;
+            }
+            break;
+        }
+
+        pos = (hdr >> CMP_DYN_XVE_CAP_NEXT_SHIFT) & CMP_DYN_XVE_CAP_NEXT_MASK;
+    }
+
+    return 0;
+}
+
 // The GSP-RM firmware blob is not rebuilt from this tree, so the keys it acts on
 // are only the ones handed to it in the table _kgspPrepareRegistry packs for this
 // GPU, which makes that table the only lever that reaches the static BAR1 policy
@@ -429,7 +519,8 @@ _kgspCmpDynAdjustRegistry(OBJGPU *pGpu, KernelGsp *pKernelGsp)
     NvU32 bDump;
     char name[32];
 
-    if ((devId != CMP_DYN_8GB_DEV_ID) && (devId != CMP_DYN_10GB_DEV_ID))
+    if ((devId != CMP_DYN_8GB_DEV_ID) && (devId != CMP_DYN_10GB_DEV_ID) &&
+        (devId != CMP_DYN_A100_DEV_ID))
     {
         return;
     }
@@ -449,8 +540,44 @@ _kgspCmpDynAdjustRegistry(OBJGPU *pGpu, KernelGsp *pKernelGsp)
               (pState != NULL) ? pState->stage : 0xffffffffU,
               (pState != NULL) ? _kgspCmpDynStageName(pState->stage) : "none");
 
-    if ((pState == NULL) || (pState->bBurned == 0U) ||
-        (pState->stage != CMP_DYN_STAGE_80G))
+    if (devId == CMP_DYN_A100_DEV_ID)
+    {
+        NvU64 fbBytes   = _kgspCmpDynFbBytes(pGpu);
+        NvU64 bar1Bytes = _kgspCmpDynBar1MaxBytes(pGpu);
+        NvU32 fromCard  = (bar1Bytes != 0ULL) ? 1U : 0U;
+
+        //
+        // A card that reached this driver as an A100 declares its own layout, so there
+        // is no burn signal here and no stage this driver is working through.  The one
+        // thing that still matters is whether what the card declares fits behind BAR1,
+        // and the two halves of that question come from the card: the framebuffer from
+        // the same two fuse words the layout is read from, the ceiling from its own
+        // resizable-BAR table.  A CMP firmware loads a table whose top is 64 GiB and an
+        // 80 GiB framebuffer does not fit behind it, so the forced-static policy is
+        // dropped the way a burned CMP drops its own wide layout; a firmware that loads
+        // a table reaching 128 GiB does, and dropping it there would take back the one
+        // aperture BAR1 P2P needs.  Where the mirror does not answer, the measured CMP
+        // ceiling stands, which is the rule this file had before the table was read.
+        //
+        if (bar1Bytes == 0ULL)
+        {
+            bar1Bytes = 64ULL << 30;
+        }
+
+        NV_PRINTF(LEVEL_ERROR,
+                  "CMP-BAR1 GPU%u: FB 0x%llx behind a BAR1 of at most 0x%llx (%s), forced "
+                  "static BAR1 %s\n",
+                  pGpu->gpuInstance, fbBytes, bar1Bytes,
+                  (fromCard != 0U) ? "the card's own table" : "no answer, the measured limit",
+                  (fbBytes <= bar1Bytes) ? "kept" : "dropped to AUTO");
+
+        if (fbBytes <= bar1Bytes)
+        {
+            return;
+        }
+    }
+    else if ((pState == NULL) || (pState->bBurned == 0U) ||
+             (pState->stage != CMP_DYN_STAGE_80G))
     {
         return;
     }
@@ -502,7 +629,7 @@ _kgspCmpDynAdjustRegistry(OBJGPU *pGpu, KernelGsp *pKernelGsp)
 
         NV_PRINTF(LEVEL_ERROR,
                   "CMP-BAR1 GPU%u: GSP registry entry #%u %s=%u -> %u (AUTO), the "
-                  "burned framebuffer no longer fits in BAR1\n",
+                  "framebuffer does not fit in BAR1\n",
                   pGpu->gpuInstance, i, name, pEntry->data,
                   NV_REG_STR_RM_FORCE_STATIC_BAR1_AUTO);
         pEntry->data = NV_REG_STR_RM_FORCE_STATIC_BAR1_AUTO;
@@ -554,8 +681,11 @@ _kgspCmpDynTableOverride(OBJGPU *pGpu, NvU32 *pCfg1, NvU32 *pLmr)
     }
 }
 
-/* One line per card: what the card ended up with, read back from the registers
- * rather than from what we meant to write. */
+/* One line per card, reporting the registers as read back rather than the values
+ * this driver intended to write.  A card that enumerates as an A100 is reported as
+ * decision=declared-layout, because the block that writes the two layout words is
+ * gated on the CMP SKUs and did not run for it.  Naming that case here prevents a
+ * 40 GiB read-back from being attributed to this driver. */
 static void
 _kgspCmpDynDecision(OBJGPU *pGpu, NvU32 devId)
 {
@@ -570,6 +700,7 @@ _kgspCmpDynDecision(OBJGPU *pGpu, NvU32 devId)
               (pState != NULL) ? pState->stage : 0xffffffffU,
               _kgspCmpDynStageName((pState != NULL) ? pState->stage :
                                                CMP_DYN_STAGE_LAST),
+              (devId == CMP_DYN_A100_DEV_ID) ? "declared-layout" :
               (_kgspCmpDynIsBurned(pGpu) != NV_FALSE) ? "wide-layout" :
                                                         "table-layout");
 }

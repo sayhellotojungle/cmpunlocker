@@ -53,8 +53,9 @@ static int __init cmp_nbr_init(void)
 		}
 
 		if (pdev->vendor != 0x10de ||
-		    (pdev->device != 0x20c2 && pdev->device != 0x2082)) {
-			pci_err(pdev, "cmp_no_bus_reset: not a CMP 170HX (%04x:%04x)\n",
+		    (pdev->device != 0x20c2 && pdev->device != 0x2082 &&
+		     pdev->device != 0x20b5)) {
+			pci_err(pdev, "cmp_no_bus_reset: not a governed NVIDIA device (%04x:%04x)\n",
 				pdev->vendor, pdev->device);
 			pci_dev_put(pdev);
 			cmp_nbr_release();
