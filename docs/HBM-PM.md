@@ -99,7 +99,10 @@ NVIDIA's own HBM clock-switch path, run from the host:
 
 1. Ask the framebuffer to stop (`NV_PFB_STOP_REQUEST`) and wait for the acknowledge. Nothing
    may be moving the memory while the clock moves, and this is the handshake firmware uses
-   for the same purpose, so it is shared with RM rather than claimed.
+   for the same purpose, so it is shared with RM rather than claimed. The ask is preceded by
+   eight reads of the PLL status register, which have to come back inside a quarter of a
+   millisecond: that is the last point at which a card that has stopped answering the
+   aperture can be refused without having had anything taken from it.
 2. Lengthen the refresh interval in every FBPA's refresh block, while the memory clock is
    still the busy one, so the interval in nanoseconds is already the right one for the clock
    the card is about to run at.
@@ -115,13 +118,19 @@ Going back up is the same sequence with the saved values, and it happens on the 
 that sees traffic. It is the direction that can cost the card rather than the clock: a stop that
 is still held leaves GSP-RM without a route to its own memory, its RPCs start timing out, and the
 card ends up needing a reset. So the way back waits with the same graded patience the stop does —
-a millisecond of spinning at the request word, then about two hundred milliseconds of sleeping
+a millisecond of spinning at the request word, then about twenty milliseconds of sleeping
 with the clear re-asserted on every round — and a failure is reported as whichever of the two
 handshake words stopped moving. The request word is a level, merged across every holder of the
 stop, and this module shares it with firmware: it can say the stop has not been released, and it
 cannot say that it never will be. A release that fails anyway takes the card out of the
 governor's hands and leaves the release owed — six further attempts on a bounded ladder, after
 which a GPU reset is what remains. See [How it fails](#how-it-fails).
+
+Everything between the stop and that clear is on a clock: the transition arms a budget when the
+stop is granted, disarms it when the release is asked for, and every wait inside the window takes
+the shorter of itself and it, because the time is not this module's to spend. The bounds the waits
+had before it each had their own, which is how one wake spent 833 ms inside a sequence that costs
+1.8 ms without a single timeout firing.
 
 That is also why a failed release is not retried once per poll, and why the port this came from
 has that branch removed: it kept the stop held after a failed release, reasoning that a card on an
@@ -141,7 +150,10 @@ across the read of its count and say that firmware armed it. Any movement in any
 any magnitude, means the card is working — including the counter that only completes the
 coverage set and ticks itself, which is what the earlier attempt to filter out here got wrong.
 A card whose firmware arms nothing useful is a card the veto can never lift, so the governor
-stays out and the card stays busy.
+stays out and the card stays busy. The veto is asked on both directions, before the stop and again
+after it: the idle direction is entered from a card that has been reported quiet for a whole
+second, and the wake is the only transition that ever starts while something is using the memory,
+so it is the one that needs the second look rather than the one that can do without it.
 
 The lease is the permission, and it comes from userspace: `tools/hbm-lease.py` asks the driver
 through NVML the three questions the kernel cannot answer on this chip — utilisation, power
@@ -763,15 +775,55 @@ being usable until somebody intervenes.
   than a transition, asks six times and then stops.
 - **A transition started under traffic that is already running is the one that costs a client.** Every
   switch takes the framebuffer away, the wake included. The wake followed two seconds later by an Xid 31
-  MMU fault in the process holding the card took 35 ms instead of the usual 1.8 ms, and with the phases
-  printed separately the fifty switches since say where that time cannot have been: the stop has cost at
-  most 25 µs and the release at most 8 µs, so 35 ms is the clock phase, a PLL using its whole 20 ms
-  `pll_wait` budget while the card's engines were already driving memory. Part of what was driving it was
-  this module's own keeper, whose polling used to accumulate under the counter floor and wake a resident
-  card every forty seconds whether anything had asked for the card or not; a floor that judges one sample
-  instead of a running total is what removes those. A wake caused by real work cannot be avoided, only
-  priced, and the line now naming the three phases is what makes the next occurrence say which one waited
-  instead of leaving it to be argued.
+  MMU fault in the process holding the card took 35 ms instead of the usual 1.8 ms. The wake that ended the
+  card took 833 ms, and with the phases printed separately it says exactly where: `stop 9 + clock 401832 +
+  release 430870`. Across the fifty switches that line has covered since, the stop has never cost more than
+  25 µs and the release never more than 8 µs, so both outliers are the clock phase and the wait for the
+  card to come back, not the handshake. The stop of the 833 ms one was granted in nine microseconds, so the
+  card was answering normally at the moment this module took its framebuffer and was not answering by the
+  time it asked for it back. Nothing
+  timed out on the way, which is the point: the clock phase is, among other things, five hundred reads of
+  the PLL status register that exist only to flush a posted write, and which at the three microseconds
+  apiece they cost on a healthy card are most of the measured 1499 µs. That loop took eight hundred
+  microseconds per read, and a loop with no deadline and no result to check records a card that has gone
+  deaf as a slow write. Part of what was driving it was this module's own keeper, whose polling used to
+  accumulate under the counter floor and wake a resident card every forty seconds whether anything had
+  asked for the card or not; a floor that judges one sample instead of a running total is what removes
+  those.
+- **The window the framebuffer is held away is a budget, not a list of waits.** Each wait inside it has
+  always had its own bound — a millisecond of spinning for the stop ACK, 20 ms for a PLL lock — and those
+  separate bounds are what made an 833 ms transition possible to not notice, because none of them was
+  individually the thing that was waiting. `CMP_HBM_FBAWAY_US` is armed at the stop and cleared the moment
+  the release is asked for, and every loop in between takes the shorter of itself and it: the ACK spin, the
+  refresh retune, the PLL waits, the five-hundred-read flush. Ten milliseconds is four times the worst
+  switch measured on the box, where fifty switches cost 1.5 to 2.3 ms and the two that cost a client cost
+  35 ms and 833 ms. Spending the budget produces a refused transition that hands the framebuffer back at
+  once, instead of a card whose memory this module cannot reach for a fifth of a minute while something is
+  trying to use it. The release keeps its patience on purpose: the clear is written before the budget is
+  cleared, so what stops is the holding and not the asking, and the ladder below goes on asking about a
+  stop that has already been given back. The rounds a release waits in before the ladder are four rather
+  than forty — the releases that worked cost 4 to 8 µs, and the ones that did not had already stopped
+  answering, so forty rounds bought nothing but the time the client was locked out.
+- **Before the stop, the card is asked whether it is there.** Eight reads of the PLL status register have
+  to come back inside 250 µs (`CMP_HBM_PROBE_READS`, `CMP_HBM_PROBE_US`) or the transition is refused
+  without the framebuffer being touched. Healthy is about three microseconds apiece; the card that lost
+  itself was at eight hundred. This is the only place in the sequence where a no is free, so it is where
+  slowness is judged: after `fb_stop()` a refusal costs the client the window as well as the transition. It
+  is a probe and not a gate — it says nothing about whether the PLL will lock — and the wake believes it
+  eight times, after which the wake goes ahead, because a guard that could pin a busy card to the low clock
+  forever is a second failure of the same shape.
+- **The wake direction asks the busy question too.** The second look at the borrowed counters ran only
+  before lowering the clock, which is backwards: the idle direction is entered from a card the samples have
+  called quiet for a whole second, while the wake is the only transition that is ever started under load,
+  and both cards were lost on a wake whose own sample line read `active 0x3` and `0 ms quiet`. A wake now
+  steps back if firmware has re-armed a counter across the stop, or if the counters have moved since the
+  sample that asked for the clock. Stepping back costs the client the stop and the release — 9 µs and 4 µs
+  on the last switch that went through — and leaves it on a clock it runs on correctly, so it is counted and
+  capped at eight, and a switch that completes re-arms the count. A step back is retried on the next poll
+  rather than on the wake's backoff: the thing being waited for is a gap between two kernels, which either
+  turns up inside a few poll intervals or does not turn up, and holding a working client at a third of its
+  memory clock for two and a half seconds to protect it from a two millisecond window is the same mistake
+  with the sign changed.
 - **A card that will not stay down stops being asked.** Being woken by the counters is the correct
   answer; being woken before the card has stayed down as long as the quiet period that put it there
   means the card was never idle, and asking it again a second later buys the register sequence and
@@ -789,9 +841,11 @@ being usable until somebody intervenes.
   re-asserting the clear and each one counted in `errors`. Either the card gives its framebuffer
   back and returns to governance with its profile re-read, or the module gives up in a
   `KERN_EMERG` line that names a GPU reset. Each of those attempts waits with the same graded
-  patience the stop does — a millisecond of spinning, then about two hundred milliseconds of
+  patience the stop does — a millisecond of spinning, then about twenty milliseconds of
   sleeping — because the request word is shared with firmware and says only that the stop has not
-  dropped yet. What patience cannot remove is the ambiguity: a request word still set reads the
+  dropped yet. Forty rounds of that patience used to cost two hundred milliseconds per attempt, and
+  measured against the releases that worked it was buying nothing: those are all in the 4 to 8 µs
+  range, and a release that had not come back by then had already stopped being answered. What patience cannot remove is the ambiguity: a request word still set reads the
   same whether firmware holds its own stop and will drop it or the card's firmware is wedged and
   never will, and only the first of those is recoverable from the host. A reset performed after the
   give-up returns the card to the driver and leaves the halt in place, so it costs the saving and

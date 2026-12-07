@@ -46,6 +46,16 @@
  * says what the operator has to do.  That is the reason to be certain before asking,
  * and the reason never to be certain on the counters alone.
  *
+ * Holding the framebuffer away from a live client is bounded in time as well as in
+ * attempts.  Every wait in the sequence was written against a card that answers, and
+ * a card that has stopped answering the aperture does not fail them, it just makes
+ * each of them take a millisecond: the two transitions that cost a client took 35 ms
+ * and 833 ms of the 1.8 ms the fifty that worked took, and no individual read was
+ * long enough to look like a timeout.  So the window from the stop request to the
+ * release request has a budget, every loop inside it takes the shorter of itself and
+ * that budget, and the card is asked whether it is answering the aperture at all
+ * before the stop is requested, where saying no is still free.
+ *
  * Two privilege masks make this possible, and the patched driver opens them
  * during the SEC2 post-BL replay it already runs for the unlock: FBPA_CFG for
  * the refresh windows and HBMPLL for the PLL.  It opens them only when it was
@@ -180,10 +190,22 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
  * not have it: see pci_dev_lock_bounded(). */
 #define CMP_HBM_RESYNC_WAIT_MS	200
 /* How long fb_wait keeps asking after the first millisecond of spinning, in
- * rounds of about 5 ms.  Two hundred milliseconds is long enough to discover that
- * the hardware is not answering at all, which is the only thing worth discovering
- * here, and short enough to hold inside the device lock while saying so. */
-#define CMP_FB_WAIT_SLEEP_ROUNDS	40
+ * rounds of about 5 ms.  Four rounds is long enough to discover that the hardware is
+ * not answering at all, which is the only thing worth discovering here, and short
+ * enough to hold inside the device lock while saying so.  It used to be forty.  Fifty
+ * timed switches on the box say that a release which works is done in 4 to 8 us, so
+ * the rounds past the fourth bought nothing except the time the client was locked out
+ * of its own memory: the release that did not come back asked for 431 ms, twice,
+ * because fb_start() waits once for the request word and once again for the ACK. */
+#define CMP_FB_WAIT_SLEEP_ROUNDS	4
+/* How long one transition may hold the framebuffer away from whatever is using the
+ * card, from the moment the stop is requested until the release is asked for.  No
+ * part of this sequence has ever measured more than 2.3 ms, so the budget is four
+ * times the worst switch on record, and the point of having one is that the two
+ * switches that cost a client took 35 ms and 833 ms: past the budget the card is
+ * not slow, it is absent, and continuing to write to it only lengthens the window
+ * in which a live engine is missing its memory. */
+#define CMP_HBM_FBAWAY_US		10000
 /* How long one PLL lock/coefficient wait may hold a stopped framebuffer.  The
  * sequence this waits for is measured in microseconds on every transition that
  * works, so a bound in milliseconds is already generous; the old 200000
@@ -193,6 +215,26 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
  * given its chance to lock. */
 #define CMP_HBM_PLL_WAIT_US		20000
 #define CMP_HBM_PLL_WAIT_RESCHED	256
+/* How many times a wake steps back when the card is found working with the
+ * framebuffer already stopped, before deciding that no gap is coming.  Each step
+ * costs the client the stop and the release and nothing else -- 9 us and 4 us on the
+ * last switch that went through -- and the card stays on the low clock meanwhile,
+ * which a client runs on correctly and more slowly.  The retries are on the poll
+ * interval rather than on the wake's backoff, so eight of them is a few hundred
+ * milliseconds of looking for the pause between two kernels of a serving loop: long
+ * enough to fall inside one if this card has them at all, short enough that a card
+ * with work waiting is not left starved of its clock by a check that is meant to
+ * protect it. */
+#define CMP_HBM_WAKE_DEFERRALS		8
+/* How long a card is allowed to take to answer an ordinary read before this module
+ * decides it is not answering *slowly* but not answering.  A healthy register read
+ * through this aperture costs about three microseconds: fifty of them plus the PLL
+ * sequence measured 1499 us for a whole clock phase.  The wake that lost the card
+ * read the same register at eight hundred microseconds each, four hundred and two
+ * times slower, and every loop it was inside simply kept going because nothing in
+ * the sequence was written to treat slowness as an answer. */
+#define CMP_HBM_PROBE_READS		8
+#define CMP_HBM_PROBE_US		250
 /* How long a release that a halt has latched behind it waits before it is
  * attempted again, and how many times this module asks before it calls the card
  * dead.  The first rung is a second rather than a poll interval because what is
@@ -312,6 +354,20 @@ struct cmp_hbm {
 	 * that -- which is the difference between a card that was slow to answer and a
 	 * card that was busy and should not have been asked at all. */
 	u32 stop_us, clock_us, release_us;
+	/* The instant by which this transition has to have asked for the framebuffer
+	 * back, armed when the stop is asked for and cleared when the clear for it is
+	 * written.  Every wait inside the window takes the shorter of itself and this,
+	 * because the cost of waiting is not borne by this module: it is borne by
+	 * whoever is trying to use the memory meanwhile. */
+	u64 fbaway_deadline;
+	/* Wakes this module stepped back because the card was found working, or was
+	 * not found answering, with the framebuffer still to be handed back. */
+	unsigned int wake_defers;
+	/* Whether the refusal the last wake got back meant "not this instant" rather
+	 * than "this transition is broken".  The first is retried on the next poll;
+	 * the second earns the backoff, and a card that is working every poll must not
+	 * be kept at the low clock by the difference between them. */
+	bool stepped_back;
 	/* Do not attempt another idle transition before this time: set after a
 	 * transition this module did not like, and the reason it is not a loop.
 	 * The wake direction has its own pair because a release that succeeded
@@ -570,6 +626,11 @@ static void cmp_hbm_halt(struct cmp_hbm *hbm, int error, const char *what)
 	 * next halt gave up before asking once. */
 	hbm->release_attempts = 0;
 	hbm->release_deadline = 0;
+	/* Nothing is holding the framebuffer in a halted state, and a deadline left
+	 * armed here would be inherited by retry_release() and by every later
+	 * fb_start(), turning the patience the ladder exists for into an immediate
+	 * timeout.  The budget is only ever armed inside a transition. */
+	hbm->fbaway_deadline = 0;
 	/* Only a card this module still holds the stop of owes a release.  A halt
 	 * that left the framebuffer running has been given back everything that was
 	 * taken from it, and the release of a card that is not answering is not the
@@ -779,6 +840,18 @@ static int capture_profile(struct cmp_hbm *hbm, void __iomem *bar)
 	return 0;
 }
 
+/* Whether the window this transition was allowed to hold the framebuffer for has
+ * run out.  Zero means no window is armed -- the reads before the stop, or a caller
+ * outside a transition -- and then no wait is bounded by it.  Every loop that can
+ * spin against this card asks, because the loops were written against a card that
+ * answers: the 401 ms that a wake spent in the clock phase was not a wait timing
+ * out, it was five hundred reads that each took a millisecond, and nothing in the
+ * sequence noticed. */
+static bool fbaway_out(struct cmp_hbm *hbm)
+{
+	return hbm->fbaway_deadline && ktime_get_ns() >= hbm->fbaway_deadline;
+}
+
 /* Shorten the refresh intervals before increasing the clock, lengthen them
  * after decreasing it.  Every field outside the interval is preserved: these
  * registers also carry the power-down policy. */
@@ -791,6 +864,10 @@ static int retune_refresh(struct cmp_hbm *hbm, void __iomem *bar, bool idle, boo
 
 		if (!(hbm->fbpas & (1u << i)))
 			continue;
+		if (fbaway_out(hbm))
+			return problem(hbm, -ETIMEDOUT,
+				       "HBM framebuffer-away budget spent during the refresh retune",
+				       fbpa(i) + CMP_REFRESH, 0);
 		addr = fbpa(i) + CMP_REFRESH;
 		value = readl(bar + addr);
 		if (!readable(value))
@@ -824,6 +901,13 @@ static int pll_wait(struct cmp_hbm *hbm, void __iomem *bar, u32 coeff,
 	u32 expected = CMP_PLL_LOCK | 1 | (bypass ? CMP_PLL_BYPASS : 0);
 	u64 deadline = ktime_get_ns() + (u64)CMP_HBM_PLL_WAIT_US * 1000;
 
+	/* A PLL that will not name itself is worth CMP_HBM_PLL_WAIT_US of this
+	 * module's interest, and no more once the transition has spent the window it
+	 * was given to hold the card's framebuffer: the wait is not free, and the
+	 * bill is the client's. */
+	if (hbm->fbaway_deadline && hbm->fbaway_deadline < deadline)
+		deadline = hbm->fbaway_deadline;
+
 	for (i = 0; i < CMP_HBM_FBPAS; i++) {
 		u32 reg = fbpa(i) + CMP_PLL_CFG, value = 0;
 
@@ -847,12 +931,46 @@ static int pll_wait(struct cmp_hbm *hbm, void __iomem *bar, u32 coeff,
 				if (value == coeff)
 					break;
 			}
-			if (ktime_get_ns() >= deadline)
+			if (ktime_get_ns() >= deadline) {
+				if (hbm->fbaway_deadline &&
+				    deadline == hbm->fbaway_deadline)
+					return problem(hbm, -ETIMEDOUT,
+						       "HBM framebuffer-away budget spent during the PLL wait",
+						       reg, value);
 				return problem(hbm, -ETIMEDOUT, phase, reg, value);
+			}
 			if (!(poll % CMP_HBM_PLL_WAIT_RESCHED))
 				cond_resched();
 			udelay(1);
 		}
+	}
+	return 0;
+}
+
+/* The reads that follow a coefficient write.
+ *
+ * NVIDIA's sequence reads the PLL status back several hundred times so that the
+ * posted write is on the far side of the aperture before the lock is asked for, so
+ * the count is what the hardware wants and is kept.  The time it takes is a
+ * different matter: these reads are MMIO against a card that this module has the
+ * framebuffer away from, and on a healthy card they are the single largest item in
+ * a transition -- about a millisecond and a half of the measured 1499 us.  The wake
+ * that lost the card spent four hundred and one milliseconds in this loop, one
+ * millisecond per read, and because the loop had neither a deadline nor a result to
+ * check, the card being deaf did not look like a failure, it looked like a slow
+ * write. */
+static int pll_flush(struct cmp_hbm *hbm, void __iomem *bar)
+{
+	u64 at = ktime_get_ns();
+	unsigned int i;
+
+	for (i = 0; i < 500; i++) {
+		readl(bar + hbm->first_fbpa + CMP_PLL_CFG);
+		if (fbaway_out(hbm))
+			return problem(hbm, -ETIMEDOUT,
+				       "HBM framebuffer-away budget spent flushing the PLL write",
+				       hbm->first_fbpa + CMP_PLL_CFG,
+				       (u32)((ktime_get_ns() - at) / 1000));
 	}
 	return 0;
 }
@@ -863,7 +981,6 @@ static int set_clock(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 	u32 cfg = readl(bar + hbm->first_fbpa + CMP_PLL_CFG);
 	u32 value = idle ? hbm->idle_coeff : hbm->busy_coeff;
 	bool bypass = (old ^ value) & CMP_PLL_PLDIV_MASK;
-	unsigned int i;
 	int ret;
 
 	/* Anything other than the two profiles we know means firmware or another
@@ -887,8 +1004,9 @@ static int set_clock(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 		udelay(2);
 	}
 	pll_write(bar, CMP_PLL_COEFF_MC2, value);
-	for (i = 0; i < 500; i++)
-		readl(bar + hbm->first_fbpa + CMP_PLL_CFG);
+	ret = pll_flush(hbm, bar);
+	if (ret)
+		goto rollback;
 	ret = pll_wait(hbm, bar, value, bypass, "HBM PLL lock/coefficient timeout");
 	if (ret)
 		goto rollback;
@@ -907,8 +1025,12 @@ rollback:
 		udelay(2);
 	}
 	pll_write(bar, CMP_PLL_COEFF_MC2, old);
-	for (i = 0; i < 500; i++)
-		readl(bar + hbm->first_fbpa + CMP_PLL_CFG);
+	/* The rollback's flush is allowed to run out of budget: `ret` already says
+	 * what went wrong, and the last thing this window needs is the report about
+	 * the card not answering being overwritten by the fact that it does not.
+	 * The writes after it are still attempted, because a card left on PLL
+	 * bypass is a worse loss than a card left unflushed. */
+	(void) pll_flush(hbm, bar);
 	if (bypass)
 		pll_write(bar, CMP_PLL_CFG_MC2, cfg);
 	return ret;
@@ -928,6 +1050,37 @@ static u32 fb_peek(struct cmp_hbm *hbm, void __iomem *bar, u32 reg)
 	return value;
 }
 
+/* Whether the card is answering the door before this module takes anything in.
+ *
+ * Every loop in the transition below is written against a card that answers: the
+ * reads are there to find out *what* the hardware said, not whether it said it.  A
+ * card whose front end has stopped servicing the aperture therefore does not fail
+ * any of them, it just makes each of them take a millisecond, which is how a 1.8 ms
+ * transition turned into an 833 ms one at the moment a client was using the memory.
+ * Nothing inside the window can be shortened after the fact, because the window is
+ * the danger; so the question is asked once, before the stop, on the register the
+ * slow phase was seen reading.  It is a probe and not a gate: eight reads that come
+ * back inside a quarter of a millisecond say nothing about whether the PLL will
+ * lock, and a card that fails it is only told to wait, never left on the low clock
+ * for good, because the guard that protects a card must not be able to starve it. */
+static int aperture_answers(struct cmp_hbm *hbm, void __iomem *bar, u32 reg)
+{
+	u64 at = ktime_get_ns();
+	unsigned int i;
+	u32 value = 0;
+
+	for (i = 0; i < CMP_HBM_PROBE_READS; i++)
+		value = fb_peek(hbm, bar, reg);
+	if (!readable(value))
+		return problem(hbm, -EIO, "HBM aperture unreadable before the stop",
+			       reg, value);
+	at = ktime_get_ns() - at;
+	if (at >= (u64)CMP_HBM_PROBE_US * 1000)
+		return problem(hbm, -ETIMEDOUT, "HBM aperture too slow to answer before the stop",
+			       reg, (u32)(at / 1000));
+	return 0;
+}
+
 static int fb_wait(struct cmp_hbm *hbm, void __iomem *bar, bool stopped)
 {
 	u32 value = 0;
@@ -940,6 +1093,8 @@ static int fb_wait(struct cmp_hbm *hbm, void __iomem *bar, bool stopped)
 				       CMP_FB_STOP_INPUT, value);
 		if (!!(value & CMP_FB_STOP) == stopped)
 			return 0;
+		if (fbaway_out(hbm))
+			break;
 		udelay(1);
 	}
 	/* Past the first millisecond the register is not going to change because
@@ -947,7 +1102,7 @@ static int fb_wait(struct cmp_hbm *hbm, void __iomem *bar, bool stopped)
 	 * up for five minutes at a 20 ms poll interval, so ask again more slowly
 	 * and for longer, and only where sleeping is legal: the whole point is to
 	 * find out within one attempt whether the hardware is answering at all. */
-	if (in_atomic() || irqs_disabled())
+	if (in_atomic() || irqs_disabled() || fbaway_out(hbm))
 		goto timeout;
 	for (i = 0; i < CMP_FB_WAIT_SLEEP_ROUNDS; i++) {
 		usleep_range(4000, 6000);
@@ -957,8 +1112,18 @@ static int fb_wait(struct cmp_hbm *hbm, void __iomem *bar, bool stopped)
 				       CMP_FB_STOP_INPUT, value);
 		if (!!(value & CMP_FB_STOP) == stopped)
 			return 0;
+		if (fbaway_out(hbm))
+			break;
 	}
 timeout:
+	/* Naming the budget as the reason matters on the way in only: on the way
+	 * out the window is deliberately already spent, and patience there belongs
+	 * to retry_release(), which is asking about a stop this module has already
+	 * told the card to drop. */
+	if (fbaway_out(hbm))
+		return problem(hbm, -ETIMEDOUT,
+			       "HBM framebuffer-away budget spent waiting for the stop ACK",
+			       CMP_FB_STOP_INPUT, value);
 	return problem(hbm, -ETIMEDOUT, stopped ? "HBM FB stop ACK timeout" :
 		       "HBM FB resume ACK timeout", CMP_FB_STOP_INPUT, value);
 }
@@ -1098,6 +1263,38 @@ static int fb_proved_busy(struct cmp_hbm *hbm, void __iomem *bar)
 	return 0;
 }
 
+/* Whether a wake may go ahead with the framebuffer already in this module's hands.
+ *
+ * The counters cannot be asked to advance here -- a counter whose own block is
+ * stopped does not count -- but they can still report the traffic that happened
+ * since the sample that decided this wake, because a reading below the floor leaves
+ * the baseline where it was and a card that is being driven keeps accumulating a
+ * movement against the last one that was big enough to count.  A card that was quiet
+ * for the whole idle period reports nothing and wakes on the spot.
+ *
+ * Stepping back is cheap in what it costs the card -- the stop and the release
+ * together measured 9 us and 4 us -- and expensive in what it withholds, so it is
+ * counted and then given up.  After CMP_HBM_WAKE_DEFERRALS looks the wake goes
+ * through whether a gap was found or not, because the alternative is a client pinned
+ * to a third of the memory clock by a check that can say nothing about a card it has
+ * already looked at eight times.  Note that this is not the 8192-event question the
+ * keeper answers: that one decides whether a card may be put to sleep, and getting it
+ * wrong costs a watt.  This one decides whether memory may be taken away from a
+ * process that is using it. */
+static int wake_found_gap(struct cmp_hbm *hbm, void __iomem *bar)
+{
+	int ret;
+
+	if (hbm->wake_defers >= CMP_HBM_WAKE_DEFERRALS)
+		return 0;
+	ret = counters_moved(hbm, bar);
+	if (ret <= 0)
+		return ret;
+	return problem(hbm, -EAGAIN,
+		       "HBM wake stepped back: engines moving with the framebuffer stopped",
+		       0, hbm->active_counters);
+}
+
 static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 {
 	u64 at;
@@ -1106,19 +1303,64 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 	if (hbm->halted)
 		return -EIO;
 	hbm->stop_us = hbm->clock_us = hbm->release_us = 0;
-	/* Refuse a card whose PLL or refresh block cannot be named before this
-	 * takes its framebuffer away, not after.  Everything here is a read. */
+	/* Set by the refusals below that mean "not this instant"; see go_busy(). */
+	hbm->stepped_back = false;
+	/* Ask before taking.  This is the only point in the sequence that can still
+	 * say no for free, and what it looks for is the shape both lost cards showed:
+	 * reads that had slowed by three orders of magnitude while a client was
+	 * driving memory.  Once the stop is granted, saying no costs the client the
+	 * window as well.  The wake direction caps how many times it will believe
+	 * the answer, because a card with work waiting that is told to stay low by
+	 * the guard meant to protect it is the failure this module must not add. */
+	if (idle || hbm->wake_defers < CMP_HBM_WAKE_DEFERRALS) {
+		ret = aperture_answers(hbm, bar, hbm->first_fbpa + CMP_PLL_CFG);
+		if (ret) {
+			if (!idle) {
+				hbm->wake_defers++;
+				hbm->stepped_back = true;
+			}
+			return ret;
+		}
+	}
+	/* Refuse a card whose PLL or refresh block cannot be named before this takes
+	 * its framebuffer away, not after.  Everything here is a read. */
 	ret = cmp_hbm_transition_ready(hbm, bar);
 	if (ret)
 		return ret;
 	at = ktime_get_ns();
+	/* From here until the clear is written, every microsecond belongs to the
+	 * client, not to this module.  Arming the budget at the stop and disarming it
+	 * at the ask is what makes that a rule rather than an intention: the two
+	 * transitions that cost a client spent 35 ms and 833 ms inside a window that
+	 * has never measured more than 2.3 ms on this box, and the reason they could is
+	 * that no single wait inside it was long enough on its own to look wrong. */
+	hbm->fbaway_deadline = at + (u64)CMP_HBM_FBAWAY_US * 1000;
 	ret = fb_stop(hbm, bar);
 	hbm->stop_us = (u32)((ktime_get_ns() - at) / 1000);
 
-	/* Nothing has been changed yet, and here is the last chance to find out
-	 * that the card should not have been asked at all. */
-	if (!ret && idle && hbm->counters_live)
+	/* Nothing has been changed yet, and here is the last chance to find out that
+	 * the card should not have been asked at all.  Both directions ask.  The wake
+	 * direction used to be the one that skipped this, which is backwards: the
+	 * idle direction is entered from a card the counters have been reporting
+	 * quiet for a whole second, while the wake is the only transition that is
+	 * ever started under load -- and both cards were lost on a wake whose own
+	 * sample line read `active 0x3` and `0 ms quiet`.  What it costs is bounded
+	 * below, and it is a card staying on a clock its client runs on correctly. */
+	if (!ret && hbm->counters_live) {
 		ret = fb_proved_busy(hbm, bar);
+		if (!ret && !idle)
+			ret = wake_found_gap(hbm, bar);
+		if (ret && !idle) {
+			/* Counted here rather than in the two places that decide it, so
+			 * that a wake refused because firmware re-armed a counter and a
+			 * wake refused because the counters moved spend the same eight
+			 * looks.  A refusal that was not counted would be a permanent
+			 * one, and a permanently refused wake is a card pinned to the
+			 * low clock by the check that was meant to save it. */
+			hbm->wake_defers++;
+			hbm->stepped_back = true;
+		}
+	}
 	at = ktime_get_ns();
 	if (!ret)
 		ret = retune_refresh(hbm, bar, idle, true);
@@ -1129,6 +1371,7 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 	hbm->clock_us = (u32)((ktime_get_ns() - at) / 1000);
 	if (!hbm->fb_stopped) {
 		hbm->release_us = 0;
+		hbm->fbaway_deadline = 0;
 		return ret;
 	}
 	if (ret) {
@@ -1158,6 +1401,12 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 					"HBM not locked after rollback, FB released anyway");
 	}
 	at = ktime_get_ns();
+	/* The ask is the end of the debt this module owes the client for this
+	 * transition: from here the stop request has been given back, and what is
+	 * left is waiting to see whether anybody comes to pick it up.  Patience in
+	 * that direction belongs to retry_release(), on its ladder, minutes from
+	 * now and outside any window that matters. */
+	hbm->fbaway_deadline = 0;
 	resumed = fb_start(hbm, bar);
 	hbm->release_us = (u32)((ktime_get_ns() - at) / 1000);
 	if (resumed) {
@@ -1171,6 +1420,12 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 		cmp_hbm_halt(hbm, resumed,
 			     hbm->reason ? hbm->reason : "fb resume failed");
 	}
+	if (!ret && !resumed)
+		/* A switch that went through is proof the guards above are looking at
+		 * a card that behaves, so the budget of refusals they were given starts
+		 * over.  Without this, eight early looks at a busy card would spend the
+		 * guard for the rest of the module's life. */
+		hbm->wake_defers = 0;
 	return resumed ? resumed : ret;
 }
 
@@ -1190,6 +1445,11 @@ static void reset_state(struct cmp_hbm *hbm)
 	 * to ask; a wake backoff earned before it no longer describes this card. */
 	hbm->wake_backoff_ms = 0;
 	hbm->wake_retry_at = 0;
+	/* Same reasoning as the backoff: the guard that steps a wake back is a claim
+	 * about how this card has been answering, and a card that has just lost its
+	 * firmware has answered nothing either way. */
+	hbm->wake_defers = 0;
+	hbm->fbaway_deadline = 0;
 	/* Keep the saved profile until the idle settings and our stop are clear. */
 	if (!hbm->idle && !hbm->fb_stopped)
 		hbm->profile = false;
@@ -1275,7 +1535,17 @@ static int go_busy(struct cmp_hbm *hbm, void __iomem *bar)
 		hbm->idle = true;
 		hbm->baseline = false;
 	}
-	if (hbm->idle)
+	/* A step back is not the failure the backoff was written for.  The backoff
+	 * exists because a transition that broke is going to break the same way
+	 * again, and asking forty seconds early buys another broken transition; a
+	 * card that was simply found working at the instant the framebuffer was in
+	 * this module's hands is expected to answer differently next time, and the
+	 * thing it is waiting for is a gap, which comes on the scale of a poll
+	 * interval or not at all.  Punishing that with the exponential would leave
+	 * the client at a third of its memory clock for two and a half seconds to
+	 * protect it from a two millisecond window, which is the same mistake with
+	 * the sign changed.  The count bounds this; the count is bounded too. */
+	if (hbm->idle && !hbm->stepped_back)
 		cmp_hbm_wake_backoff(hbm, ktime_get_ns());
 	return ret;
 }

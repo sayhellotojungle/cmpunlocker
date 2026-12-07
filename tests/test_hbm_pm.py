@@ -1528,6 +1528,95 @@ def test_a_failed_wake_cannot_become_a_stop_release_storm():
         "the one place that checked every controller after the write has stopped checking them"
 
 
+def test_the_window_the_card_is_held_in_is_a_budget_and_the_card_is_asked_first():
+    """833 ms inside a 1.8 ms sequence, and not one of the waits noticed it.
+
+    Every loop in the transition already had its own bound, which is precisely how the wake
+    that lost the card was able to take 833 ms: none of them was individually the thing that
+    was waiting.  Five hundred reads of the PLL status register -- a posted-write flush, with
+    no deadline and no result to check -- went from three microseconds apiece to eight
+    hundred, and the client spent four hundred and one milliseconds of clock phase plus four
+    hundred and thirty of release waiting for a framebuffer this module was still holding.  A
+    card that has stopped answering the aperture does not fail a read, it makes it slow, so
+    the questions have to be asked as questions: how long the card takes to answer, before
+    anything is taken, and how long this module is allowed to keep it taken.
+    """
+    assert "#define CMP_HBM_FBAWAY_US\t\t10000" in MODULE and \
+        "#define CMP_HBM_PROBE_US\t\t250" in MODULE and \
+        "#define CMP_HBM_WAKE_DEFERRALS\t\t8" in MODULE, \
+        "the three numbers that bound this are being spelled out somewhere else"
+
+    transition = between("static int hbm_transition", "static void reset_state")
+    armed = transition.index("hbm->fbaway_deadline = at + (u64)CMP_HBM_FBAWAY_US * 1000")
+    assert armed < transition.index("fb_stop(hbm, bar)"), \
+        "the budget is being armed after the framebuffer has already been taken"
+    assert transition.rindex("hbm->fbaway_deadline = 0;") < \
+        transition.rindex("resumed = fb_start(hbm, bar)"), \
+        "the release is being bounded by a budget that had already expired when the clear "\
+        "was written: what the window costs the client ends at the ask, not at the answer"
+
+    # The budget has to be asked by every loop that can spin, not by one of them.
+    for start, end in (("static int retune_refresh", "static int pll_wait"),
+                       ("static int pll_wait", "static int set_clock"),
+                       ("static int fb_wait", "static int fb_stop")):
+        body = between(start, end)
+        assert "fbaway_out(hbm)" in body, \
+            "%s is holding the framebuffer on its own clock again" % start
+    flush = between("static int pll_flush", "static int set_clock")
+    assert "for (i = 0; i < 500; i++)" in flush and "fbaway_out(hbm)" in flush, \
+        "the flush lost either the count the hardware wants or the deadline the card needs"
+    released = between("static int fb_start", "static int fb_proved_busy")
+    assert "fbaway_out" not in released, \
+        "a release that has already been asked for is losing its patience to a spent budget"
+
+    probe = between("static int aperture_answers", "static int fb_wait")
+    assert "CMP_HBM_PROBE_READS" in probe and "CMP_HBM_PROBE_US" in probe and \
+        "readable(value)" in probe, \
+        "the probe is not timing a fixed number of reads, or is not checking what came back"
+    assert transition.index("aperture_answers(hbm, bar,") < armed, \
+        "the card is being asked whether it is there after its framebuffer has been taken"
+
+    # The wake direction asks the busy question now, and the guard that does it is capped,
+    # because the failure mode it prevents and the failure mode it would add are the same one.
+    assert "idle && hbm->counters_live" not in transition, \
+        "the second look is still only being taken on the way down, which is the direction "\
+        "that never starts under load"
+    assert transition.index("fb_stop(hbm, bar)") < transition.index("wake_found_gap(hbm, bar)"), \
+        "the counters are being asked before the stop, where a stopped block cannot answer"
+    gap = between("static int wake_found_gap", "static int hbm_transition")
+    assert "counters_moved(hbm, bar)" in gap and "CMP_HBM_WAKE_DEFERRALS" in gap, \
+        "stepping back is uncapped, or is not asking the counters at all"
+    # Every way a wake can be told "not now" spends the same budget of looks: one that
+    # was not counted would be a permanent refusal, and a permanently refused wake is a
+    # card pinned to the low clock by the guard that was meant to save it.
+    assert transition.count("hbm->wake_defers++") == 2 and \
+        transition.count("hbm->stepped_back = true;") == 2, \
+        "one of the two ways a wake steps back is uncounted, which makes it the way that "\
+        "never stops refusing"
+    assert "hbm->wake_defers = 0;" in transition, \
+        "eight early looks would spend the guard for the life of the module"
+    busy = between("static int go_busy", "static int go_idle")
+    assert "hbm->idle && !hbm->stepped_back" in busy and \
+        "cmp_hbm_wake_backoff(hbm, ktime_get_ns())" in busy, \
+        "a card that was merely found working is being punished with the backoff a broken "\
+        "transition earned, which holds a serving client at the low clock for seconds"
+    reset = between("static void reset_state", "static int go_busy")
+    assert "hbm->wake_defers = 0;" in reset and "hbm->fbaway_deadline = 0;" in reset, \
+        "a card that has just lost its firmware is being judged on the history of the one "\
+        "it no longer has"
+    halt = between("static void cmp_hbm_halt", "static u32 coeff_mhz")
+    assert "hbm->fbaway_deadline = 0;" in halt, \
+        "a halted card is handing a spent budget to every later release attempt"
+    assert "#define CMP_FB_WAIT_SLEEP_ROUNDS\t4\n" in MODULE, \
+        "forty rounds of asking a card that had already stopped answering, and the client "\
+        "locked out for the whole of them"
+
+    for phrase in ("The window the framebuffer is held away is a budget",
+                   "Before the stop, the card is asked whether it is there",
+                   "The wake direction asks the busy question too"):
+        assert phrase in DOC, "the doc no longer says why this exists: %s" % phrase
+
+
 def test_the_release_ladder_is_fresh_for_every_halt():
     """A recovered release used to leave its attempt counter at the number it took.
 
