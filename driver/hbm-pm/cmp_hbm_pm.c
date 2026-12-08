@@ -507,6 +507,9 @@ static bool enable = true;
 /* On by default, because with it off the record of the accident that cost a
  * reboot had no switches, no timings and no register values in it. */
 static bool log_transitions = true;
+/* Off by default: the measured transition stops the framebuffer and this one
+ * does not.  See the comment in hbm_transition() for what that trades. */
+static bool live_clock;
 
 static void cmp_hbm_requeue(unsigned long delay);
 static void cmp_hbm_resync(void);
@@ -598,6 +601,13 @@ MODULE_PARM_DESC(enable, "Govern the cards at all (default: on; off leaves every
 
 module_param(log_transitions, bool, 0644);
 MODULE_PARM_DESC(log_transitions, "Log every idle/busy switch with the register values around it (default: on)");
+
+/* Change the clock with the framebuffer left running instead of stopping it.
+ * See the comment in hbm_transition(): the stop is what a client can lose its
+ * memory to, and this trades that window for a PLL switch under live traffic.
+ * Off by default because the second has not been measured on a loaded card. */
+module_param(live_clock, bool, 0644);
+MODULE_PARM_DESC(live_clock, "Change the HBM clock with the framebuffer running instead of stopping it: no framebuffer-away window, but the PLL switches under live traffic (default: off)");
 
 /* The card is off limits to the governor.  Called when the framebuffer has been
  * asked to stop and this module cannot prove it asked them to start again.
@@ -1328,37 +1338,52 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 	if (ret)
 		return ret;
 	at = ktime_get_ns();
-	/* From here until the clear is written, every microsecond belongs to the
-	 * client, not to this module.  Arming the budget at the stop and disarming it
-	 * at the ask is what makes that a rule rather than an intention: the two
-	 * transitions that cost a client spent 35 ms and 833 ms inside a window that
-	 * has never measured more than 2.3 ms on this box, and the reason they could is
-	 * that no single wait inside it was long enough on its own to look wrong. */
-	hbm->fbaway_deadline = at + (u64)CMP_HBM_FBAWAY_US * 1000;
-	ret = fb_stop(hbm, bar);
-	hbm->stop_us = (u32)((ktime_get_ns() - at) / 1000);
+	/* The measured path stops the framebuffer around the clock change, and its
+	 * ACK means the controllers may be stopped -- not that a client has stopped
+	 * submitting.  A request that arrives after the ACK finds its memory gone and
+	 * ends up wedged even though the release puts the clock back, which is what
+	 * took the cards this governor has cost.  `live_clock` leaves the framebuffer
+	 * running and changes the refresh interval and the PLL underneath it: there is
+	 * no window in which a client's memory is unavailable, and the risk moves to
+	 * the switch itself.  Off by default because that risk has not been measured
+	 * on a loaded card; the stop, its budget and the post-stop guards are what the
+	 * rest of this file is written around and are skipped whole when it is on. */
+	if (!live_clock) {
+		/* From here until the clear is written, every microsecond belongs to
+		 * the client, not to this module.  Arming the budget at the stop and
+		 * disarming it at the ask is what makes that a rule rather than an
+		 * intention: the two transitions that cost a client spent 35 ms and
+		 * 833 ms inside a window that has never measured more than 2.3 ms on
+		 * this box, and the reason they could is that no single wait inside it
+		 * was long enough on its own to look wrong. */
+		hbm->fbaway_deadline = at + (u64)CMP_HBM_FBAWAY_US * 1000;
+		ret = fb_stop(hbm, bar);
+		hbm->stop_us = (u32)((ktime_get_ns() - at) / 1000);
 
-	/* Nothing has been changed yet, and here is the last chance to find out that
-	 * the card should not have been asked at all.  Both directions ask.  The wake
-	 * direction used to be the one that skipped this, which is backwards: the
-	 * idle direction is entered from a card the counters have been reporting
-	 * quiet for a whole second, while the wake is the only transition that is
-	 * ever started under load -- and both cards were lost on a wake whose own
-	 * sample line read `active 0x3` and `0 ms quiet`.  What it costs is bounded
-	 * below, and it is a card staying on a clock its client runs on correctly. */
-	if (!ret && hbm->counters_live) {
-		ret = fb_proved_busy(hbm, bar);
-		if (!ret && !idle)
-			ret = wake_found_gap(hbm, bar);
-		if (ret && !idle) {
-			/* Counted here rather than in the two places that decide it, so
-			 * that a wake refused because firmware re-armed a counter and a
-			 * wake refused because the counters moved spend the same eight
-			 * looks.  A refusal that was not counted would be a permanent
-			 * one, and a permanently refused wake is a card pinned to the
-			 * low clock by the check that was meant to save it. */
-			hbm->wake_defers++;
-			hbm->stepped_back = true;
+		/* Nothing has been changed yet, and here is the last chance to find
+		 * out that the card should not have been asked at all.  Both
+		 * directions ask.  The wake direction used to be the one that skipped
+		 * this, which is backwards: the idle direction is entered from a card
+		 * the counters have been reporting quiet for a whole second, while the
+		 * wake is the only transition that is ever started under load -- and
+		 * both cards were lost on a wake whose own sample line read
+		 * `active 0x3` and `0 ms quiet`.  What it costs is bounded below, and
+		 * it is a card staying on a clock its client runs on correctly. */
+		if (!ret && hbm->counters_live) {
+			ret = fb_proved_busy(hbm, bar);
+			if (!ret && !idle)
+				ret = wake_found_gap(hbm, bar);
+			if (ret && !idle) {
+				/* Counted here rather than in the two places that decide
+				 * it, so that a wake refused because firmware re-armed a
+				 * counter and a wake refused because the counters moved
+				 * spend the same eight looks.  A refusal that was not
+				 * counted would be a permanent one, and a permanently
+				 * refused wake is a card pinned to the low clock by the
+				 * check that was meant to save it. */
+				hbm->wake_defers++;
+				hbm->stepped_back = true;
+			}
 		}
 	}
 	at = ktime_get_ns();
@@ -2675,9 +2700,10 @@ static struct cmp_hbm_worker *worker_start(struct pci_dev *pdev)
 	list_add_tail(&worker->node, &workers);
 	mutex_unlock(&workers_lock);
 	pci_info(pdev,
-		 "cmp_hbm_pm: governor registered mode=%s idle_ms=%u poll_ms=%u lease_ms=%u idle_ndiv=%u idle_pldiv=%u idle_refresh=%u wake_events=%u transition=fb-stop/bypass\n",
+		 "cmp_hbm_pm: governor registered mode=%s idle_ms=%u poll_ms=%u lease_ms=%u idle_ndiv=%u idle_pldiv=%u idle_refresh=%u wake_events=%u transition=%s\n",
 		 mode_name(), idle_ms, poll_ms, lease_ms, idle_ndiv, idle_pldiv,
-		 idle_refresh, wake_events);
+		 idle_refresh, wake_events,
+		 live_clock ? "live-clock" : "fb-stop/bypass");
 	reschedule(worker, 0);
 	return worker;
 fail:

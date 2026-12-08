@@ -1617,6 +1617,39 @@ def test_the_window_the_card_is_held_in_is_a_budget_and_the_card_is_asked_first(
         assert phrase in DOC, "the doc no longer says why this exists: %s" % phrase
 
 
+def test_the_clock_can_be_changed_without_stopping_the_framebuffer():
+    """The stop is the window a client loses its memory to; a bench path skips it.
+
+    The stop ACK means the controllers may be stopped, not that a client has
+    stopped submitting, so a request that arrives after the ACK can be wedged even
+    though the release puts the clock back.  `live_clock` leaves the framebuffer
+    running and changes the refresh interval and the PLL underneath it.  What this
+    pins is that the stop, its budget and the post-stop guards all sit inside the
+    one condition, so the live path cannot half-take the framebuffer, and that the
+    retune is outside it where a client's memory keeps running.
+    """
+    transition = between("static int hbm_transition", "static void reset_state")
+    guard = transition.index("if (!live_clock) {")
+    stop = transition.index("fb_stop(hbm, bar)")
+    assert guard < stop, "the stop is outside the live_clock guard"
+    for call in ("hbm->fbaway_deadline = at + (u64)CMP_HBM_FBAWAY_US * 1000",
+                 "hbm->stop_us = (u32)((ktime_get_ns() - at) / 1000)",
+                 "fb_proved_busy(hbm, bar)", "wake_found_gap(hbm, bar)",
+                 "resumed = fb_start(hbm, bar);"):
+        assert transition.index(call) > guard, \
+            "%s is outside the live_clock guard, so it runs with the framebuffer up" % call
+    assert transition.index("retune_refresh(hbm, bar, idle, true)") > stop and \
+        transition.index("set_clock(hbm, bar, idle)") > stop and \
+        transition.index("retune_refresh(hbm, bar, idle, false)") > stop, \
+        "the clock change is still inside the framebuffer-away window"
+    # `ret` has to be zero on the way into the guard: the preflight returns its own
+    # error, and a stale one would skip the live path's retune without saying so.
+    assert transition.index("cmp_hbm_transition_ready(hbm, bar)") < guard, \
+        "the preflight no longer runs, and therefore answers, before either path"
+    assert "module_param(live_clock, bool, 0644);" in MODULE
+    assert "`live_clock`" in DOC
+
+
 def test_the_release_ladder_is_fresh_for_every_halt():
     """A recovered release used to leave its attempt counter at the number it took.
 

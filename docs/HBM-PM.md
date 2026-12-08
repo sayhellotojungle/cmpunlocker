@@ -170,9 +170,9 @@ half of the decision is something a reader has to take on faith.
 
 ## The knobs
 
-Ten of the eleven are runtime-writable under `/sys/module/cmp_hbm_pm/parameters/`, and writing
+Eleven of the twelve are runtime-writable under `/sys/module/cmp_hbm_pm/parameters/`, and writing
 any of them reschedules the poll immediately, so a measurement does not need a reload. The
-eleventh decides which cards the module takes at all and is read at load.
+twelfth decides which cards the module takes at all and is read at load.
 
 | Knob | Default | What it is |
 | --- | --- | --- |
@@ -185,6 +185,7 @@ eleventh decides which cards the module takes at all and is read at load.
 | `idle_ndiv` | `20` | PLL N divider while idle. The clock is `27 MHz * ndiv / mdiv / pldiv`, with `mdiv` the card's own. |
 | `idle_pldiv` | `1` | PLL post divider while idle. Changing it is the case that needs the bypass, and so the one that costs a few more microseconds. |
 | `idle_refresh` | `48` | Refresh interval while idle, in units of eight busy-clock periods. Too small and the memory draws refresh current for nothing; 0 is refused. |
+| `live_clock` | `N` | Change the clock with the framebuffer left running instead of NVIDIA's stop/retune/release sequence. It removes the window in which a client can find its memory stopped -- the failure that took a card on a request that arrived between the stop ACK and the release -- and moves the risk to the PLL switching under live traffic, which has not been measured on a loaded card. A bench setting until it has: on an idle card it only proves the register sequence runs, and the race it exists for needs a request in flight to show. |
 | `wake_events` | `0` | Events one sample of a borrowed counter has to report before the governor calls that movement work. `0` is what the module loads with and what the empty-card columns of this file were measured under: one event refuses the card, and on a card nobody holds that costs nothing. The keeper raises it to `resident_wake_events` when it arms the resident rule, and refuses to arm that rule if the governor will not take the floor -- see below, because the number is bounded at both ends by measurements rather than tuned. The floor is a threshold on one sample: a movement under it is spent, and the baseline advances past it. Comparing a sample against a baseline that only accepted readings move turns the floor into a delay, and the keeper's ~520 events a round reach 8192 in sixteen of them, which is how a card with a resident engine came to be woken every forty seconds. What still sees a real workload too small for the floor is shape rather than count: a counter that moves in every one of four consecutive samples is work at any size. Above `1<<20` the write is refused: that ceiling is already twelve times the smallest movement any request has produced on this hardware (81981 events, from an eight-token completion), so a floor at the cap is a floor that could swallow a health check whole, and the largest sample a request has produced is 7580103. What the keeper arms, 8192, is fifteen times the noisiest keeper round ever read (545 events) and a tenth of the quietest request. |
 | `log_transitions` | `Y` | Log each switch as it happens, with the clock it moved to, the two framebuffer handshake registers around it, why a wake happened when the counters did not explain it (`because idle lease stale`), and how long the register sequence took. On by default: an unlogged switch cannot be attributed to a wattmeter column afterwards, and this is the only record of the switch's own timing. |
 
