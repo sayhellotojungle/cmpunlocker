@@ -27,8 +27,8 @@ SELF = "test_privacy.py"
 # always expected. None of that is a claim this repository makes about itself, so none of
 # it is scanned; this is the same list tests/repo.py already skips, widened by the two
 # shapes a build is allowed to leave in a working tree. A scan that read a vendor tree
-# reported fifty leaks on the machine that had actually built, which is the machine on
-# which the scan would be believed.
+# would report leaks of its own on the machine that had actually built, which is the
+# machine on which the scan would be believed.
 NOT_SHIPPED_DIRS = set(SKIP_DIRS) | {"logs"}
 GENERATED_BY_A_BUILD = re.compile(r"\.mod\.c$")
 

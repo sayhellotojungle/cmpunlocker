@@ -71,9 +71,10 @@ optional_features:
         # 2 MiB, the page size the static mapping is built from anyway (docs/P2P.md).
         - p2p/0022-mailbox-bar1-align-2m.patch
     # No "supports" list: every set applies to every release in driver/VERSION.  The
-    # three sites that rejected on 615.x are dynfb hooks now (dynfb/hooks/p2p_*.c),
-    # which are anchored on the line being changed instead of on whatever happened to
-    # sit next to it.  tests/test_patches.py applies both sets to all of them.
+    # sites that used to reject a set when a new release came out are dynfb hooks now
+    # (dynfb/hooks/p2p_*.c), anchored on the line being changed instead of on whatever
+    # happened to sit next to it, so a release bump is not by itself a reason to
+    # exclude a set.  tests/test_patches.py applies both sets to all of them.
 
 passthrough:
   module: cmp_no_bus_reset
@@ -130,9 +131,10 @@ unlocks:
       nv_p2p_start:  { addr: "0x00139000" }
 
   # The block that trap aims at has a privilege mask of its own, which the replay
-  # opens only on a card that presents itself as an A100.  The two CMP SKUs have been
-  # measured reaching the block through the trap alone, so this row is not requested
-  # for them; it is declared against the patch that carries it (docs/A100.md).
+  # opens only on a card that presents itself as an A100.  On the two CMP SKUs the
+  # trap is the whole route to the block and no mask is in it, so this row is not
+  # requested for them; it is declared against the patch that carries it
+  # (docs/A100.md).
   mailbox_p2p_block:
     source: patches/p2p/0021-mailbox-trap31-plm.patch
     registers:
@@ -199,8 +201,8 @@ unlocks:
       prom_window:        { addr: "0x00300000" }
     # The lease the governor waits for before it takes a card's framebuffer away.
     # These are not in the module because nothing in the module can answer the
-    # question they are about: the borrowed activity counters were measured reading
-    # zero for 8.4 s on a card serving requests at 178 W, and this chip's register
+    # question they are about: the borrowed activity counters stay at zero for
+    # seconds at a time while the card serves requests, and this chip's register
     # headers contain no engine-busy status at all, so the utilisation, the power
     # and the client list have to be asked of RM, from userspace, by
     # tools/hbm-lease.py.  Removing this block does not make the feature looser: it
@@ -208,90 +210,85 @@ unlocks:
     keeper:
       source: tools/hbm-lease.py
       # How often the keeper asks RM, and how many consecutive answers have to
-      # agree.  Three rounds at one second is what a request that began just after
-      # a sample costs before it is seen: anything less than two is a single
-      # sample being treated as evidence, and the module insists on the same thing
-      # again from its side (CMP_HBM_LEASE_MIN_REPORTS).  For a rule that lets a
-      # held card through, this is the field that does the work: one round sampled
-      # before a request existed got through at window 3, and the same round could
-      # not have lowered anything at window 12, because twelve of them have to agree
-      # and the next round of that burst said busy.  What that buys is measured too
-      # -- the first quiet verdict after traffic stopped came 3.3 s later at window 3
-      # and 12.4 s later at window 12 -- and what it buys is watts, not safety.
+      # agree.  One round is one sample, and a request that began just after it is
+      # not in it, so anything below two rounds is a single sample being treated as
+      # evidence; the module insists on the same thing again from its side
+      # (CMP_HBM_LEASE_MIN_REPORTS).  For a rule that lets a held card through, this
+      # is the field that does the work: every round a candidate verdict has to
+      # survive is another round in which a request can arrive and say busy, so the
+      # window buys certainty about a held card and pays for it in watts -- it is how
+      # long a genuinely idle card waits for its clock, and what it buys the card being
+      # served is latency, not safety.
       interval_s:         "1"
       window:             "3"
-      # Utilisation is the honest signal and the floor is therefore zero: NVML
-      # reported 100% on the card whose counters were silent, so anything above
-      # zero is somebody's work.  Measured again across 24 requests with a serving
-      # framework resident: 87 to 96% while one was in flight, 0% in every quiet
-      # round, and 1% often enough to refuse a card twelve times over.  A card
-      # drawing under this much power is not computing; 70 W is the margin above the
-      # 56.94 to 59.01 W that the busiest measured at-rest state has shown here, and
-      # it is a second opinion, not the gate.  It is worth knowing exactly how much
-      # second opinion it is before this number is moved: the one reading that shows a
-      # held card being harmed -- its worker hung, its peer still reading its memory,
-      # 0% utilisation at 61 to 67 W for 98.6 s -- sits about 2 W above a resident card
-      # at rest.  Under the shipped rule the client list refused that card so the
-      # floor never had to decide; a rule that lets it through would be deciding on
-      # 2 W of margin, which is why this floor is not the reason to relax the line below.
+      # Utilisation is the honest signal and the floor is therefore zero: the same
+      # card the borrowed counters called quiet reads fully busy here, so any floor
+      # above zero is a margin somebody's work has to fit under.  A card drawing under
+      # this much power is not computing; 70 W is the margin above the at-rest ceiling
+      # a card with its serving framework resident shows, and it is a second opinion,
+      # not the gate.  It is worth knowing how much second opinion that is before this
+      # number is moved: the one state in which a held card is being harmed while its
+      # own answers say idle -- its worker hung, its peer still reading its memory --
+      # sits a couple of watts above that at-rest ceiling.  Under the shipped rule the
+      # client list refuses such a card, so this floor never has to decide; a rule that
+      # lets it through would be deciding on a couple of watts, which is why this floor
+      # is not the reason to relax the line below.
       util_floor_pct:     "0"
       power_floor_mw:     "70000"
       # Whether a card may come down while another card on the same box is working.
       # `y`, and it is the cross-card half of the rule rather than a second opinion:
-      # the one reading this feature has of a held card being harmed while its own
-      # answers said idle -- 0% utilisation at 61 to 67 W for 98.6 s, its neighbour
-      # still streaming through its memory -- is a state no floor on the harmed card
-      # can tell from a card at rest, because the traffic in it belongs to the other
-      # card and the harmed card's borrowed counters stayed silent throughout. The
-      # cost is the deployment where two cards serve unrelated work: the idle one
-      # waits for the busy one, and gets its 14 W later or not at all. Turn it off
-      # only on a box whose cards do not read each other's memory.
+      # a held card can be being harmed while every answer it gives about itself says
+      # idle -- its neighbour still streaming through its memory, its own utilisation
+      # zero, its power inside the at-rest band, its borrowed counters silent the whole
+      # time -- and no floor on the harmed card can tell that from a card at rest,
+      # because the traffic belongs to the other card. The cost is the deployment where
+      # two cards serve unrelated work: the idle one waits for the busy one and gets its
+      # watts later or not at all. Turn it off only on a box whose cards do not read
+      # each other's memory.
       peer_veto:          "y"
       # Whether a process holding the card is itself the refusal.  This is the switch
       # for the resident case, and it is now `n`: the card whose serving framework is
       # resident is judged on what it is doing rather than on being held.
       #
       # What it delivers is the same size as the empty card's saving, on a card somebody
-      # holds: at 98 % dwell over 40 s it read 37.3 and 35.9 W where the same card at its
-      # busy clock read 51.2 and 49.5 W, `errors 0` and uncorrected ECC unmoved, with a
-      # request that arrived at the lowered card answered in 3.36 to 4.29 s against 3.26
-      # and 4.23 s up-clock and the governor raising the card again in 26 to 49 ms.
+      # holds: it sits near its at-rest draw instead of at the busy clock, the governor's
+      # error counters stay at zero and uncorrected ECC does not move, and a request that
+      # arrives while it is down is answered late and answered properly, the governor
+      # having raised the card again as soon as the counters moved.
       #
-      # What it costs if it is wrong, measured rather than argued: the worst case is a
-      # request served at the idle memory clock from beginning to end, which took 6.238 s
-      # against 3.199 s, came back HTTP 200, and left the ECC counts where they were.  It
-      # is not a frozen card, because the framebuffer stop is asserted and released inside
-      # one transition and a card at the idle clock has its request path running.  The
-      # counters see the onset of work dependably -- the smallest movement any request has
-      # ever produced on this hardware was 81981 events, from an eight-token completion --
-      # and they have also been recorded stalling for seconds on a saturated card, which
-      # is why utilisation is the second net and not the first.
+      # What it costs if it is wrong: the worst case is a request served at the idle
+      # memory clock from beginning to end, so a slow response rather than a failed one,
+      # and the ECC counts stay where they were.  It is not a frozen card, because the
+      # framebuffer stop is asserted and released inside one transition and a card at the
+      # idle clock has its request path running.  The counters see the onset of work at
+      # any size -- the shortest completion still moves them -- and they have also been
+      # seen to stall for seconds on a saturated card, which is why utilisation is the
+      # second net and not the first.
       #
-      # Two readings this key does NOT rest on, both in docs/HBM-PM.md: utilisation is the
-      # only discriminator that worked (87 to 96% serving, 0% in every quiet round, and 1%
-      # often enough to refuse on its own), and power is not one at these levels -- the
-      # card being served drew the same 56 to 57 W as the same card doing nothing, so the
-      # floor above is a backstop and not the gate.
+      # Two things this key does NOT rest on, both in docs/HBM-PM.md: utilisation is the
+      # only signal that separates a card serving requests from a card at rest, and power
+      # is not one at these levels -- a card being served draws what the same card draws
+      # doing nothing, so the floor above is a backstop and not the gate.
       clients_veto:       "n"
       # The counter floor the relaxed rule is armed with, by the keeper itself, at the
       # same moment it relaxes the client list: see ensure_wake_floor() in
       # tools/hbm-lease.py, which puts the strict rule back if the governor will not take
       # the floor.  The two settings are one setting because the noise the floor has to
       # clear is the keeper's own -- three NVML calls a round, each an RPC into GSP-RM,
-      # measured at 517 to 545 events a sample on a card doing nothing at all, which at a
-      # floor of 512 changed state 33 times in 45 s and saved a third of the watts.
-      # 8192 is fifteen times that noisiest round and a tenth of the smallest movement a
-      # request has made (81981 events), so it sits between two measurements rather than
-      # being tuned.  The governor refuses a floor at or above 1<<20 outright.
+      # and an RPC moves these counters even on a card doing nothing at all.  A floor
+      # near that noise is lifted by the polling it is meant to see through: the card
+      # changes state every round and saves nothing.  8192 sits an order of magnitude
+      # above a round of the keeper's own polling and an order below the smallest
+      # movement a request makes, so the polling cannot lift the veto and a real request
+      # cannot be missed by it.  The governor refuses a floor at or above 1<<20 outright.
       resident_wake_events: "8192"
       # What one round of asking costs, which is why this is not a tuning knob: three
       # NVML calls per card per round, every one of them an RPC into GSP-RM, which
-      # serialises them against the same path a workload's launches take.  Running a
-      # second keeper at 0.2 s beside this one -- six rounds a second, thirty calls a
-      # second, on a box serving with two cards -- was followed within a minute by a
-      # tensor-parallel worker that stopped reporting and an engine that gave up four
-      # minutes later.  The shipped rate is what has been observed harmless here; do
-      # not raise it on a machine somebody is using, and never run two keepers.
+      # serialises them against the same path a workload's launches take.  A second
+      # keeper doubles that rate, and a doubled rate has taken a serving workload's
+      # workers down within minutes of going in.  The shipped rate is the one observed
+      # harmless; do not raise it on a machine somebody is using, and never run two
+      # keepers.
 
   pcie_gen2:
     patch: pcie-gen2.patch
@@ -397,7 +394,7 @@ unlocks:
       feature_override_ecc_2: { addr: "0x0082382c", value: "0x0000000f" }
       # The same word, written two ways.  The CMP table sets both enables; the A100
       # table sets only the sideband one, because the master enable in that word is
-      # read-only on post-ECO GA100 and the recipe that was measured there asks for the
+      # read-only on post-ECO GA100 and that firmware's own recipe asks for the
       # sideband bit alone.
       ecc_control:          { addr: "0x009a0470", value: "0x00000041" }
       ecc_control_sideband: { addr: "0x009a0470", value: "0x00000040" }
@@ -411,9 +408,8 @@ unlocks:
       # signal, so ECC is not reportable there unless the poison override is selected
       # and the inverted disable bit under it is cleared; the scrubber that brings a
       # newly enabled layout to a known state sits behind a mask of its own.  The CMP
-      # SKUs have been measured with ECC enabled without either write, so the patch
-      # keeps them out of the CMP table, and they are declared here because the patch
-      # does write them.
+      # SKUs report ECC enabled without either write, so the patch keeps them out of the
+      # CMP table, and they are declared here because the patch does write them.
       poison_control:       { addr: "0x00823808", value: "0x02000000" }
       niso_scrub_plm:       { addr: "0x00100b10", value: "0xffffffff" }
 

@@ -106,8 +106,8 @@ is the one feature that also needs host setup and a real transfer test to mean a
                   is bigger than any BAR1 it can be given. Needs the PRI decode
                   trap that the closed GSP-RM is denied for those registers to be
                   armable; where it is not, the driver leaves P2P unsupported rather
-                  than reporting copies that move garbage. Measured on two 80 GiB
-                  cards at Gen4 x16, 20-25 GB/s per direction.
+                  than reporting copies that move garbage. What a copy costs on this
+                  route is the link, not the mailbox.
                   See docs/P2P.md before choosing.
   --p2p=off      No P2P overrides (the default).
                   Whichever path: a capability report is not a transfer, so verify
@@ -437,9 +437,8 @@ info "Disarming boot-time PCIe retrain, and installing the manual helper"
 # disarm list rather than the install list: nv_cmp170hx_retrain_gen2() does that
 # step from nv.c's init path, with the BAR0 writes a userspace helper cannot make,
 # and an upgrade that left the old unit enabled would retrain the link again after
-# the driver had trained it.  Measured on the bench on 2026-11-18 with the unit
-# disabled: both soft cards came up at LnkSta=0x1102 and the fused card at 0x1104,
-# with no userspace write to the link at all.
+# the driver had trained it.  With the unit disabled every card comes up at the speed
+# the driver left it at, with no userspace write to the link at all.
 #
 # The helper remains installed for two operations that are performed by hand after
 # boot and do not require a unit:

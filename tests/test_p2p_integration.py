@@ -256,7 +256,7 @@ class P2PIntegration(unittest.TestCase):
         merged = dict(self.env, **env)
         # repo.bash(), not "bash": on Windows the name on PATH can be the WSL launcher,
         # which starts no Linux process at all and answers with a service error, and
-        # every one of the ~120 assertions below would then be a verdict about the host.
+        # every assertion below would then be a verdict about the host.
         return subprocess.run([repo.bash(), str(self.project / script), *args],
                               env=merged, text=True, errors="replace",
                               capture_output=True, timeout=60)
@@ -890,10 +890,12 @@ class ContentChecker(unittest.TestCase):
         self.tool.CUDA = self.real_cuda
 
     def test_sizes_bracket_the_window_the_mailbox_is(self):
-        # 64 KiB is PCIE_P2P_WRITE_MAILBOX_SIZE and the tags are per 128 KiB page,
-        # which is where the measured failure started: 32 MiB copied, the first
-        # 0x20000 bytes right.  One byte either side of each boundary, because a
-        # check that lands exactly on a size proves nothing about the next chunk.
+        # 64 KiB is PCIE_P2P_WRITE_MAILBOX_SIZE and the tags are per 128 KiB page, so
+        # the list carries one byte either side of each boundary: a check that lands
+        # exactly on a size proves nothing about the next chunk.  And the list carries a
+        # size many tags deep (32 MiB), because an unprogrammed window returns CUDA_OK
+        # and stops moving at the first tag -- any copy that fits in one page passes on
+        # the failure this is here to find.
         for size in (64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1,
                      128 * 1024 - 1, 128 * 1024, 128 * 1024 + 1, 32 * 1024 * 1024):
             self.assertIn(size, self.tool.SIZES)
@@ -943,7 +945,7 @@ class ContentChecker(unittest.TestCase):
 
     def test_bandwidth_mode_still_catches_a_window_that_stops_moving(self):
         # Timing a copy whose bytes were never looked at would have called the g250
-        # failure a 20 GB/s success.
+        # failure a full-bandwidth success.
         class StuckWindow(_FakeCuda):
             def copy(self, dest, dest_context, source, source_context, size):
                 _FakeCuda.copy(self, dest, dest_context, source, source_context,

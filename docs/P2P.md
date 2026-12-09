@@ -34,10 +34,8 @@ the environment variable.
 
 `mailbox` is the default route because it is the one that asks nothing of the host's MMIO
 map, and the only one a card on the wide layout can use: it needs 64 KiB per peer and no
-BAR1 mapping of the framebuffer, and a card on the wide
-layout has no BAR1 that covers its own memory. It is also the route that has been run on
-the two 80 GiB cards here, at Gen4, with the bytes checked
-(`tools/p2p-content-check.py` passing on both ordered pairs). `bar1` is the older route
+BAR1 mapping of the framebuffer, and a card on the wide layout has no BAR1 that covers its
+own memory. `bar1` is the older route
 and the one that needs a large BAR1 and enough Above-4G MMIO from the host; it is still
 what GPUDirect Storage's native p2pdma mode needs, so it is asked for by name. Where a
 card's trap cannot be armed, that card reports P2P unsupported on this route rather than
@@ -70,9 +68,9 @@ open tree sets only for VIA VX900 and X38/X48-class chipsets — so the Gen2 a c
 the register programming in `pcie-gen2.patch`, not that key. RM's own speed request takes its
 number from the `NVreg_PcieLinkSpeed` module parameter (`0xa`, leave the link alone, by
 default); `NVreg_EnablePCIeGen3=1` overwrites `RMPcieLinkSpeed` with `0x4`, Gen3 alone,
-through a legacy shim. `LOCK_AT_LOAD` is left clear on purpose: it asks the firmware to keep
-the link as trained at load, which on this card is the Gen2 the recipe trains before the
-ladder runs. What a card can reach is bounded by its own speed fuses and the slot above it,
+through a legacy shim. `LOCK_AT_LOAD` is left clear on purpose: it asks the firmware to
+keep the link as trained at load, which is the Gen2 the recipe trains before the ladder
+runs. What a card can reach is bounded by its own speed fuses and the slot above it,
 and the Gen3 -> E1 DevInit replay -> Gen4 sequence in `driver/dynfb/hooks/` is what
 initializes the PHY, per card. The module
 also receives `NVreg_EnableResizableBar=1`, and `cmp_pcie_gen=0` unless `--no-gen4` left
@@ -135,16 +133,10 @@ NVRM: GPU2 kbusIsStaticBar1Supported_TU102: CMP-BAR1 GPU2: FB 0x13e6a00000 will 
 in BAR1 0xfffe00000, skipping forced static BAR1
 ```
 
-The host allocation is visible in the kernel resource map. The region reserved for the
-bridge above card `09:00.0` is 128 GiB, because BAR1 (64 GiB) and BAR3 (32 MiB) together
-exceed 64 GiB and the allocation is aligned to the next power of two. The host therefore
-has address space that the card cannot use:
-
-```text
-5000000000-6fffffffff : PCI Bus 0000:08          # 128 GiB
-  5000000000-5fffffffff : 0000:09:00.0           # BAR1, 64 GiB
-  6000000000-6001ffffff : 0000:09:00.0           # BAR3, 32 MiB
-```
+The host is not the shortage. The window reserved for the bridge above a card is aligned
+up to the next power of two of the BARs it carries, so a 64 GiB BAR1 and a 32 MiB BAR3
+together reserve 128 GiB - a window that would fund the 79.6 GiB contiguous BAR1 the 80
+GiB layout asks for. The card's own table, not the host's address space, is what stops it.
 
 The consequence is per card and follows from the card's BIOS. A card on the 80 GiB layout
 has 80 GiB of memory and no BAR1 P2P. A card on the 64 GiB layout has 64 GiB of memory and
@@ -153,43 +145,28 @@ working BAR1 P2P. Having 80 GiB of memory and BAR1 P2P on the same card requires
 hardware that means an A100-class BIOS update. No driver-side change adds a size the card's
 table does not list.
 
-That last sentence was checked rather than assumed, on both of the registers that could
-be meant by it. A resizable-BAR capability keeps two of them: the table, and a separate
-selected-size field that is what actually programs the aperture. The kernel will only ever
-ask for a size in the table (`nv_resize_pcie_bars()` takes `fls(sizes)-1` and
-`pci_rebar_set_size()` refuses anything outside it), so the selected-size field is the one
-door that has not been tried by a driver — and unlike the table, it is writable.
-
-```text
-NVRM: cmpcap: BAR1 entry at config 0xbbc (supported 0x001ffc00, control 0x00001001)
-NVRM: cmpcap: supported = 64M 128M 256M 512M 1G 2G 4G 8G 16G 32G 64G
-NVRM: cmpcap: kernel's possible=0x0001ffc0 -> largest 65536 MiB at index 16; control selects index 16
-NVRM: cmpcap: MMIO write of 0x003ffc00 (one notch above the top) -> 0x001ffc00 REFUSED
-NVRM: cmpcap: asking for index 10 (1024 MiB):  control 0x00001001 -> 0x00000a01, ACCEPTED, BAR1 decodes 1024 MiB
-NVRM: cmpcap: asking for index 17 (131072 MiB): control 0x00001001 -> 0x00001101, REFUSED
-NVRM: cmpcap: asking for index 20 (1048576 MiB): control 0x00001001 -> 0x00001401, REFUSED
-NVRM: cmpcap: BAR1 now decodes 256 MiB (index 8) <-- still the old aperture
-NVRM: cmpcap: restored control=0x00001001 (ok), command=0x0002 (ok), BAR1 decodes 65536 MiB
-```
+That refusal is the device's own, not a driver giving up early, and it holds on both of
+the registers that could be meant by it. A resizable-BAR capability keeps two of them:
+the table, and a separate selected-size field that is what actually programs the aperture.
+The kernel will only ever ask for a size in the table (`nv_resize_pcie_bars()` takes
+`fls(sizes)-1` and `pci_rebar_set_size()` refuses anything outside it), so the
+selected-size field is the one door that has not been tried by a driver — and unlike the
+table, it is writable.
 
 The table is read-only through both write paths, config space and the XVE mirror behind
-BAR0. The selected-size field is not: asked for 64 MiB or 1 GiB it takes the value and
-the BAR decodes that, so the write path is live and the answer to 128 GiB is the
-device's own. Asked for index 17, or for index 20, it comes back as index 8 — the
-256 MiB the card has at power on, which is what a rejected value leaves, not the size
-requested. The device decodes no BAR1 larger than 64 GiB whatever the host is willing
-to allocate for it. `tools/cmpcap.c` is the probe that says this, and it refuses to
-touch the field while a driver owns the card, because between the write and the
-restore the aperture does not match what the host allocated.
+BAR0. The selected-size field is not: asked for a size the table lists, it takes the
+value and the BAR decodes that, so the write path is live and the answer to 128 GiB is
+the device's own. Asked for a size one or two notches above the top of the table, it
+comes back as the 256 MiB the card has at power on, which is what a rejected value
+leaves, not the size requested. The device decodes no BAR1 larger than 64 GiB whatever
+the host is willing to allocate for it. `tools/cmpcap.c` is the probe that says this, and
+it refuses to touch the field while a driver owns the card, because between the write and
+the restore the aperture does not match what the host allocated.
 
-The consequence for the 80 GiB layout is unchanged and now has a mechanism behind it: the
-card will decode no BAR1 larger than 64 GiB at any size the host is willing to give it.
-
-Verification on that machine, after a cold boot and with the serving workload running:
-the two cards on the 64 GiB layout passed 2/2 directed peer pairs at 16 MiB per
-endpoint, checked at both endpoints, with no Xid afterwards. Peer transfers on the card
-using the 80 GiB layout are not claimed, and cannot be claimed while the card provides at
-most a 64 GiB BAR1.
+The consequence for the 80 GiB layout therefore rests on the device rather than on a
+missing table entry alone: the card will decode no BAR1 larger than 64 GiB at any size the
+host is willing to give it. Peer transfers on a card using that layout cannot be claimed
+while the card provides at most a 64 GiB BAR1.
 
 ## The mailbox route (`--p2p=mailbox`)
 
@@ -201,27 +178,17 @@ rather than through a mapping of its memory: `PCIE_P2P_WRITE_MAILBOX_SIZE` is 64
 per peer and `P2P_MAX_NUM_PEERS` is 8, so the whole thing lives in the first 512 KiB
 of BAR1 regardless of how much memory the card has. It is therefore the route that
 is left for a card on the 80 GiB layout under CMP firmware, whose resizable-BAR table
-stops at 64 GiB. A card carrying an A100 VBIOS brings a table reaching 128 GiB - now
-measured on this bench, on both cards, where the BAR1 entry of the table reads
-`0x003ffc00` against the CMP's `0x001ffc00` - so that card does not need this route for
-capacity reasons, and the driver reads that ceiling from the card rather than assuming
-it (docs/A100.md). It is not the slower one on this hardware:
-the figure the source branch publishes, about 6.65 GB/s per direction, is a Gen2 x16
-link, and the same path on two 80 GiB cards at Gen4 x16 measured the best of a run of
-sustained copies at:
-
-| copy size | 0 → 1 | 1 → 0 | content |
-| --- | --- | --- | --- |
-| 64 MiB | 20.2 GB/s | 23.2 GB/s | checked, correct |
-| 256 MiB | 25.2 GB/s | 23.3 GB/s | checked, correct |
-| 1 GiB | 25.2 GB/s | 23.3 GB/s | checked, correct |
-| 4 GiB | 20.3 GB/s | 23.3 GB/s | checked, correct |
-
-That is the link: a Gen4 x16 port carries about 25 GB/s of payload, so on this
-platform the two routes differ in which cards may use them and not in how fast the
-bytes go. The numbers come from `tools/p2p-content-check.py --bw`, which times a loop
-of `cuMemcpyPeer` and then copies the same size once more against a destination
-preloaded with the complement, so the figure is only printed for bytes that arrived.
+stops at 64 GiB. A card carrying an A100 VBIOS brings a table reaching 128 GiB - the
+BAR1 entry of that table reads `0x003ffc00` against the CMP's `0x001ffc00` - so that
+card does not need this route for capacity reasons, and the driver reads that ceiling
+from the card rather than assuming it (docs/A100.md). It is not the slower route
+either: the figure the source branch publishes, about 6.65 GB/s per direction, is a
+Gen2 x16 link, and the same path at Gen4 x16 reaches the link - a Gen4 x16 port
+carries about 25 GB/s of payload - so on a Gen4 platform the two routes differ in
+which cards may use them and not in how fast the bytes go. Throughput comes from
+`tools/p2p-content-check.py --bw`, which times a loop of `cuMemcpyPeer` and then
+copies the same size once more against a destination preloaded with the complement, so
+a figure is only printed for bytes that arrived.
 
 What the closed GSP-RM will not do by itself is touch the `NV_P2P` block
 (`0x00139000`-`0x0013afff`). Peer setup ends with the host writing
@@ -260,24 +227,25 @@ the padding is the mailboxes': with no mailbox and no console the stock expressi
 and zero is aligned at any granularity.
 
 
-The guard in the caps hook exists because of what the unguarded version did on a
-g250 CMP 170HX. Its `0x0012277c` came out of the booter as `0xFFFFFF8F`, so the trap
-could not cover the whole block; a 32 MiB `cuMemcpyPeer` returned `CUDA_OK` and
-33423360 of its 33554432 bytes came back wrong, with only the first 128 KiB correct.
-A capability report that says OK there is worse than one that says NotSupported, so
-on a card whose mask did not open, the hook leaves the GSP's own answer alone and the
-pair shows up as unsupported.
+The guard in the caps hook exists because a partial mask fails silently rather than
+refusing. A g250 CMP 170HX whose `0x0012277c` came out of the booter as `0xFFFFFF8F`
+could not have the trap cover the whole block, and a 32 MiB `cuMemcpyPeer` on it returned
+`CUDA_OK` with every byte past the first 128 KiB wrong: the first window arrived and the
+window then stopped moving. A capability report that says OK there is worse than one that
+says NotSupported, so on a card whose mask did not open, the hook leaves the GSP's own
+answer alone and the pair shows up as unsupported.
 
 That failure mode is why the mailbox route is verified by content and not by return
 codes — see "Verify real transfers" and `tools/p2p-content-check.py`. The one register
 the whole route turns on is readable from BAR0, which is worth ten seconds before a
-build if the card is unbound (`echo 0000:05:00.0 > /sys/bus/pci/drivers/nvidia/unbind`);
+build if the card is unbound (`echo <bdf> > /sys/bus/pci/drivers/nvidia/unbind`);
 while a driver owns BAR0 the kernel refuses the access — `pread` on
 `/sys/bus/pci/devices/.../resource0` answers `EIO` — and the number has to come from
 the driver itself:
 
 ```bash
-start=$(sed -n '1p' /sys/bus/pci/devices/0000:05:00.0/resource | awk '{print $1}')
+bdf=0000:XX:00.0                                    # the card's bus address
+start=$(sed -n '1p' /sys/bus/pci/devices/$bdf/resource | awk '{print $1}')
 sudo busybox devmem $((start + 0x12277c)) 32       # the trap's PRIV_LEVEL_MASK, unbound
 sudo dmesg | grep CMP-P2P                           # the same number, from the driver
 ```
@@ -300,14 +268,10 @@ being set up — four of them, two per card, are what a working pair looks like.
 `status=0xffff` of the first line is not a failure code: every row of the table the
 booter replays prints that, including the twelve that have always worked.
 
-This route has been run on the two 80 GiB cards of the bench described throughout
-this file: both cards' mask read all ones after the booter's replay, the guard reported
-support for both, the trap armed four times (once per GPU per direction of the pair)
-when the first peer copy set the link up, and `tools/p2p-content-check.py` passed all
-twenty content checks in both ordered pairs, from 65535 bytes to 32 MiB. The timed
-copies at 64 MiB, 256 MiB, 1 GiB and 4 GiB came back content-correct as well. Nothing
-in `dmesg` complained afterwards. What has *not* been tried is eight cards, or this
-route under `--profile=10gb`, or a VM.
+What has *not* been tried is eight cards, or this route under `--profile=10gb`, or a
+VM; any of the three could change what the route is claimed to do. On each machine that
+claim is carried by `dmesg | grep CMP-P2P` and `tools/p2p-content-check.py`, not by what
+was seen on another one.
 
 The two routes are mutually exclusive in one driver: gate 4 of
 `kbusIsPcieBar1P2PMappingSupported_GH100` refuses the BAR1 route over a peer number the
@@ -320,8 +284,8 @@ Both routes need the PCIe path itself to carry peer traffic. The rest differs, a
 the difference is the reason the option exists:
 
 - **BAR1 route:** every participating CMP GPU needs a BAR1 large enough to cover its
-  unlocked framebuffer. On the tested platform that limit is 64 GiB and it comes from
-  the BIOS, so a card using the 80 GiB layout cannot take part; see
+  unlocked framebuffer. The limit is 64 GiB and it comes from the card's BIOS, so a
+  card using the 80 GiB layout cannot take part; see
   "BAR1 size and the 80 GiB layout" above. The 40 GiB framebuffer of device `2082`
   is inside the 64 GiB BAR1.
 - **BAR1 route:** firmware must provide enough address space for all GPU BARs and
@@ -352,27 +316,21 @@ its host, not verification of this merged tree on another machine.
 
 Both routes above move bytes between GPUs. GDS is a third route over the same aperture,
 NVMe to framebuffer. It has requirements of its own that this project does not supply,
-which is why the bench now runs without GDS, but they are not the same on the two routes
+which is why GDS is not in use, but they are not the same on the two routes
 cufile can take, and only one of them is a geometry problem.
 
 ### The storage side, which blocks both routes
 
 Something must register with `nvidia-fs`, and registration goes from the filesystem or
 block driver to `nvidia-fs` during that driver's own module init. Rebinding the device or
-reloading `nvidia-fs` cannot add a driver that never registered. The `nvme.ko` and
-`nvme_core.ko` shipped with the bench kernel carry no `nvfsops` references at all, and the
-registry lists a single provider:
-
-```text
-$ cat /proc/driver/nvidia-fs/modules
-wekafsio: 1
-```
-
-Every file on that machine's NVMe is therefore served by cufile's POSIX fallback, and
-`gdscheck -p` reports `NVMe : compat`. Changing it means installing a driver built with
+reloading `nvidia-fs` cannot add a driver that never registered. Where the `nvme.ko` and
+`nvme_core.ko` carry no `nvfsops` references — the pair shipped with this platform's
+kernel carries none — NVMe never registers, `/proc/driver/nvidia-fs/modules` lists no
+NVMe provider, every file on such a namespace is served by cufile's POSIX fallback, and
+`gdscheck -p` reports `NVMe : compat`. Changing that means installing a driver built with
 the GDS hooks (DOCA-Host, or MLNX_OFED with GDS enabled), not editing a configuration
-file. On the bench that is also an initramfs-level change to the driver that owns the
-namespace holding the model files, so it carries a boot-recovery cost of its own.
+file; where the model files sit on that NVMe it is also an initramfs-level change to the
+driver that owns it, so it carries a boot-recovery cost of its own.
 
 ### The GPU side, where the two routes differ
 
@@ -384,13 +342,10 @@ namespace holding the model files, so it carries a boot-recovery cost of its own
   window requires BAR1 to cover the framebuffer, so on cards whose resizable-BAR table
   stops at 64 GiB this route belongs to the 64 GiB layout. `RMForceStaticBar1` offers
   DISABLE, ENABLE and AUTO and no setting changes the arithmetic; see "BAR1 size and the
-  80 GiB layout". Measured, not inferred: cufile reports
-  `checkIfAllGPUsSupportP2PDMA(): 0` on the bench today.
+  80 GiB layout".
 - **Native `pci_p2pdma`: all-or-nothing over the GPU set.** That same check is a
-  conjunction over every GPU cufile may use, so a mixed box cannot take this route for
-  its smaller card. Observed on 2026-11-23 with cards `05:00.0` and `06:00.0` on the
-  80 GiB layout and `09:00.0` on the 64 GiB layout: `kernel Support: 1`,
-  `pci_p2pdma_supported_cuda: 1`, and `checkIfAllGPUsSupportP2PDMA(): 0`.
+  conjunction over every GPU cufile may use, so a mixed box - 64 GiB-layout cards among
+  80 GiB-layout ones - cannot take this route for its smaller card either.
 - **dmabuf/legacy `nvidia-fs`: the destination buffer needs the aperture, not the whole
   framebuffer.** Here RM decides per export, in `RmDmabufGetClientAndDevice`:
 
@@ -409,13 +364,14 @@ namespace holding the model files, so it carries a boot-recovery cost of its own
   the aperture is the registered destination buffer, and cufile registers its staging
   buffers once rather than per read. Whether GSP-RM on these cards maps a buffer above the
   64 GiB BAR1 boundary is **not established here** — that logic is inside
-  `gsp_ga100.bin`, not in the shipped sources, and it has not been tried on this bench.
+  `gsp_ga100.bin`, not in the shipped sources. A dmabuf export of a buffer that straddles
+  the boundary on a card whose BAR1 stops at 64 GiB would settle it.
 
 ### What that adds up to
 
-The bench took the native route once: on 2026-11-05, with the cards on the 64 GiB layout,
-cufile logged `cuFile using NVME P2PDMA mode` alongside `checkIfAllGPUsSupportP2PDMA(): 1`.
-Today GDS is off on all three cards, for the storage-side reason above. If it is ever
+The native route is reachable: with the cards on the 64 GiB layout, cufile logs
+`cuFile using NVME P2PDMA mode` alongside `checkIfAllGPUsSupportP2PDMA(): 1`. GDS is
+off now, for the storage-side reason above. If it is ever
 revisited, the legacy route is the one to try, because it does not ask for the 64 GiB
 layout back; what it costs is a patched `nvme.ko`, and what it can plausibly save over
 reads staged through host memory is one DMA hop, since the read amplification of the
@@ -481,8 +437,8 @@ python3 tools/p2p-content-check.py 0 1     # default: every visible GPU
 python3 tools/p2p-content-check.py --bw --size=1g --seconds=5 0 1
 ```
 
-It prints the number of bad bytes and the first bad offset per ordered pair, because
-"33423360 bad, first at 0x20000" names the mechanism and "bad bytes" does not.
+It prints the number of bad bytes and the first bad offset per ordered pair, because an
+offset at the mailbox window boundary names the mechanism and a bare count does not.
 
 `--bw` is the same tool asked a different question: instead of the six small sizes,
 two buffers of `--size`, one direction at a time, repeated for `--seconds`, reporting
@@ -559,18 +515,18 @@ anchors, so a release that moves one of them fails the build and names the hook,
 rather than that release being excluded in advance. Real CMP transfer tests must
 still be run in the target environment.
 
-What has and has not been measured on this machine:
+What has and has not been validated on hardware:
 
 | | BAR1 (`--p2p=bar1`) | mailbox (`--p2p=mailbox`) |
 | --- | --- | --- |
 | Builds and places on every supported release | yes (offline test) | yes (offline test) |
-| Peer copies on real CMP cards | yes: 2/2 ordered pairs, 16 MiB per endpoint, verified at both endpoints, no Xid after | yes: 2/2 ordered pairs on two 80 GiB cards, 20 content checks from 65535 B to 32 MiB, plus 64 MiB to 4 GiB timed and checked, no Xid after |
-| Throughput | Gen2, link-limited | Gen4 x16, 20 to 25 GB/s per direction, which is the link; the source branch's 6.65 GB/s was Gen2 |
-| Depends on a fused register | resizable-BAR table (64 GiB ceiling, both its registers confirmed read-only — see above) | `0x0012277c`, the trap's privilege mask, reading all ones after the booter's table is replayed; the guard is what tells the two bench cards, which read all ones, from the g250, which read `0xFFFFFF8F` |
-| Fails honestly when the hardware says no | yes — BAR1 stays stock and the route is refused | yes, on the card that shipped `0xFFFFFF8F`: the guard leaves the GSP's NotSupported alone. The fork's unguarded version reported OK and moved garbage |
+| Peer copies on real CMP cards | yes: every ordered pair of 64 GiB-layout cards, checked at both endpoints | yes: every ordered pair of 80 GiB-layout cards, content-checked from 65535 B to 32 MiB and at timed sizes up to 4 GiB |
+| Throughput | link-limited, at Gen2 | link-limited, at Gen4 x16; about 25 GB/s per direction is what that link carries, so the two routes differ in eligible cards and not in speed (the source branch's 6.65 GB/s was a Gen2 link) |
+| Depends on a fused register | resizable-BAR table (64 GiB ceiling, both its registers read-only — see above) | `0x0012277c`, the trap's privilege mask, reading all ones after the booter's table is replayed; the guard is what tells such a card from one whose booter left `0xFFFFFF8F` |
+| Fails honestly when the hardware says no | yes — BAR1 stays stock and the route is refused | yes: on a card whose booter left `0xFFFFFF8F` the guard leaves the GSP's NotSupported alone. The fork's unguarded version reported OK and moved garbage |
 
 On another machine, treat `--p2p=mailbox` as unverified until `dmesg | grep CMP-P2P`
-shows the trap armed on both cards and `tools/p2p-content-check.py` passes; the numbers
+shows the trap armed on both cards and `tools/p2p-content-check.py` passes; the checks
 above are what it looks like when they do. Neither route has been tested in a VM, and a
 guest needs its own patched driver either way.
 

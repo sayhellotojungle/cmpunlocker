@@ -64,12 +64,11 @@ class DynfbFiles(unittest.TestCase):
         """80 GiB of framebuffer is only short of a BAR1 if the card's own table says so.
 
         The rule began as a constant: 64 GiB, the top of the resizable-BAR table a CMP
-        firmware loads.  A CMP carrying an A100 VBIOS loads a table whose top is 128 GiB
-        (measured on both cards of the bench: the bitmap at config 0xbbc reads 0x003ffc00
-        there and 0x001ffc00 on the CMP, and bit 21 is 128 GiB), and dropping the
-        forced-static policy on that card took back the one aperture BAR1 P2P can use.
-        So the ceiling is read off the card, and the constant only answers for a card
-        whose mirror does not.
+        firmware loads.  A CMP carrying an A100 VBIOS loads a table whose top is 128 GiB:
+        the two firmware images differ by bit 21 of the bitmap the card mirrors at config
+        0xbbc, and bit 21 is 128 GiB.  Dropping the forced-static policy on that card
+        took back the one aperture BAR1 P2P can use, so the ceiling is read off the card,
+        and the constant only answers for a card whose mirror does not.
         """
         text = read(DYNFB / "cmp_dynamic.h")
         helper = text[text.index("_kgspCmpDynBar1MaxBytes(OBJGPU *pGpu)"):]
@@ -123,13 +122,12 @@ class DynfbFiles(unittest.TestCase):
     def test_a_link_that_trains_below_its_target_keeps_its_speed(self):
         """Gen4 is the card's ceiling, not the link's: a trained Gen3 stays trained.
 
-        Measured on the bench: the burned card's fuses allow Gen4, the bridge above
-        it is a Gen3 link upstream, and the retrain landed on LnkSta 0x1103.  The
-        first version of this hook answered that by calling the Gen2 recipe, which
-        spent a stable 8 GT/s link to be strict about a speed the slot cannot carry.
-        The fallback may only be reachable from a link that failed to train above
-        Gen2, and the ordering of the payload is the only thing that says so here,
-        so it is checked rather than asserted.
+        A card whose fuses allow Gen4 behind a Gen3 upstream bridge trains one rung
+        short of what it asked for, and the first version of this hook answered that
+        by calling the Gen2 recipe, which spent a stable 8 GT/s link to be strict
+        about a speed the slot cannot carry.  The fallback may only be reachable from
+        a link that failed to train above Gen2, and the ordering of the payload is the
+        only thing that says so here, so it is checked rather than asserted.
         """
         body = masked(read(DYNFB / "hooks" / "nv_gen4.c"))
         # Definition, the Gen3 rung, that rung again if the E1 block dropped the
@@ -157,12 +155,12 @@ class DynfbFiles(unittest.TestCase):
     def test_a_held_rung_is_not_given_back_by_the_gen2_fallback(self):
         """The floor is the highest rung the walk stood on, not Gen2.
 
-        Reported on a Gen3 board: the card's fuses allow Gen4, so the hook aims Phase C
-        at Gen4, the 16 GT/s equalisation is refused and the link comes back at 5 GT/s,
-        and the first version of this fell through to the Gen2 recipe.  It had confirmed
-        8 GT/s at both ends twice in that same walk.  The board was measured to carry
-        Gen3, the refuse says nothing about that rung, and dropping to Gen2 is the same
-        bandwidth thrown away for no safety the bench measurement was written against.
+        A card whose fuses allow Gen4 has this hook aim Phase C at Gen4; the 16 GT/s
+        equalisation can be refused and the link come back at 5 GT/s, and the first
+        version of this fell through to the Gen2 recipe even though that same walk had
+        confirmed 8 GT/s at both ends twice.  A refuse says nothing about a rung the
+        walk is standing on, and giving that rung back is as much bandwidth thrown
+        away for no safety as the Gen3 case above was written against.
         """
         body = masked(read(DYNFB / "hooks" / "nv_gen4.c"))
         rung_held = body.find("held = trained;")
@@ -207,13 +205,12 @@ class DynfbFiles(unittest.TestCase):
     def test_the_gen3_rung_is_asked_of_both_ends_before_the_phy_init_block(self):
         """The first rung has to be a rung the partner is standing on too.
 
-        Measured on an EPYC server (card 41:00.0 on root port 40:03.1): the pass
-        that raised only the card's own rate fields left the link at 5 GT/s, because
-        the Gen2 retrain two lines earlier had pinned the port's target speed to
-        Gen2 and an AMD root port honours that.  The E1 block then replayed onto a
-        PHY that was still at 5 GT/s, the 5 -> 16 GT/s request missed, and the card
-        was left on Gen2 for the uptime; the companion unit that appeared on that
-        host worked because its second pass started from a link settled at 8 GT/s.
+        The link reports its slower end, and an AMD root port honours the target speed
+        the Gen2 retrain two lines earlier pinned it to, however the card's own rate
+        fields read.  A pass that raised only the card's end therefore left the link at
+        5 GT/s, the E1 block replayed onto a PHY still at 5 GT/s, the 5 -> 16 GT/s
+        request missed, and the card stayed on Gen2 for the uptime; the variant that
+        worked was the one whose second pass started from a link settled at 8 GT/s.
         So the Gen3 rung is asked of both ends, confirmed at both ends, and sits
         before the E1 block rather than beside it.
         """
@@ -249,15 +246,16 @@ class DynfbFiles(unittest.TestCase):
         # The booter's Gen2 clamp (XVE_OVR=0x6) has to come off on every path.  While it
         # is in place the PHY is pinned to 5 GT/s and the card refuses the ask whatever
         # LNKCTL2 says at either end, so a write skipped by an LTSSM poll that timed out
-        # is a refusal the retries cannot get past - which is the shape of the field
-        # report with six identical "Gen3 rung not held" lines on a board that advertises
-        # 8 GT/s.  Shape, not prose: at the function's own indent rather than nested.
+        # is a refusal the retries cannot get past - which is the shape of a field
+        # report that is nothing but the same "Gen3 rung not held" line, on a board that
+        # advertises 8 GT/s.  Shape, not prose: at the function's own indent rather than
+        # nested.
         clamp = [ln for ln in body.split("\n") if "writel(0x8U, bar0 + 0x8872c)" in ln]
         self.assertEqual(len(clamp), 1, "exactly one thing takes the booter's clamp off")
         self.assertTrue(clamp[0].startswith("    writel("),
                         "the booter's Gen2 clamp comes off unconditionally")
-        # And the refusal says whether that is the reason, because nothing else on that
-        # box can tell a pinned PHY from a board that cannot carry 8 GT/s.
+        # And the refusal says whether that is the reason, because nothing else in the
+        # log can tell a pinned PHY from a board that cannot carry 8 GT/s.
         refused = body.find("held = trained")
         self.assertIn("XVE_OVR=0x", read(DYNFB / "hooks" / "nv_gen4.c")[rung_guard:refused],
                       "a refused rung reports the state of the booter's Gen2 clamp")

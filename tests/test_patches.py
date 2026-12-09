@@ -197,8 +197,8 @@ def test_the_a100_ecc_writes_are_booter_only_and_in_the_reference_order():
     assert "bootAttempts" not in branch, "the gate is RM's attempt counter again"
     # Every way out of the block that is not its own handover still hands the borrowed
     # permissions back: the refused launches, a WPR2 the recipe does not survive, and a
-    # framebuffer the scrubber declined to recode. Leaving them open is the failure this
-    # box cannot undo, and handing the geometry over on top of memory that was never
+    # framebuffer the scrubber declined to recode. Leaving them open is the failure a
+    # reboot does not undo, and handing the geometry over on top of memory that was never
     # recoded is how the first build lost the card.
     assert branch.count("_kgspSec2PostblTimingA100CloseBorrowed(pGpu)") == 3, \
         "a path out of the block leaves the apertures open, or hands over uncoded memory"

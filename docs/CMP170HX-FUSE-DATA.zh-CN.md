@@ -1,14 +1,11 @@
-# CMP 170HX 台架熔丝实测与 80 GiB 配方（2026-11-17 已验证）
+# CMP 170HX 熔丝数据与 80 GiB 配方
 
 状态：**09 卡 80 GiB 端到端通过**（`Total 81920 / Reserved 726 MiB / Free 81194 MiB`，
 单次 78 GiB 分配写满并读回干净，Xid 0）。05/06 两张保持 `65536 / 626 / 64911`，
-其间 BAR1 P2P（`cuCtxEnablePeerAccess` + 64 MiB 对端拷贝）仍正常。
+BAR1 P2P（`cuCtxEnablePeerAccess` + 64 MiB 对端拷贝）不受影响。下文配方现实现于
+`driver/dynfb/cmp_dynamic.h`（最初以 `cmp-dynamic.patch` 形式落地）。
 
-验证用的产物：`nvidia.ko` md5 `df6109d8e75df9f5bbd624be0622ad44`，
-`cmp-dynamic.patch` md5 `fb4a100e06cad606ee659207de203424`（同一策略，现为 `driver/dynfb/cmp_dynamic.h`），内核 `6.18.18.c1107-trim`，
-驱动 610.57.04。完整日志与补丁存于台架 `/root/evidence-80g/`。
-
-## 熔丝实测（只读采集）
+## 熔丝数据（只读采集）
 
 `ffprobe.ko` 读 BAR0 + 熔丝控制器 CMD_READ：
 
@@ -50,7 +47,7 @@
 64 GiB 与 80 GiB 两种启动之间**没有任何 64 GiB 上限字段**。也就是说 64 GiB 这道墙
 从来不在硬件里。
 
-## 80 GiB 最终配方（09 卡实测通过）
+## 80 GiB 最终配方
 
 | # | 位置 | 动作 |
 |---|---|---|
@@ -59,7 +56,7 @@
 | 3 | `_kgspPrepareRegistry` 内第二次 `osPackageRegistry` 之后 | 把送给 GSP-RM 的 `RMForceStaticBar1` 由 `1(ENABLE)` 改成 `2(AUTO)` |
 | 4 | `kern_bus_tu102.c` 强制静态 BAR1 分支 | FB 装不进 BAR1 时对 CMP 返回 `NV_ERR_NOT_SUPPORTED` 而非 `NV_ERR_INVALID_REGISTRY_KEY` |
 
-判据（09 卡本轮日志）：
+判据（配方生效时 dmesg 依次出现）：
 
 ```
 CMP-BAR1 GPU2 pre-init CFG1=0x02449000 LMR=0x00000288 burned=1 stage=0
@@ -73,7 +70,7 @@ _kgspInitGpuProperties: SEC2_DEBUG: static-info AFTER: fb_length=0x1400000000 la
 RmInitAdapter: SEC2_DEBUG: late PMA extension status=0x0
 ```
 
-`Reserved = fbLength - wprStart`（这条等式两边逐位吻合：81920 − 64909 = 17011 是旧值），
+`Reserved = fbLength - wprStart`（旧配置下即 81920 − 64909 = 17011 MiB），
 所以 WPR 必须坐在 FB 顶部才有几百 MiB 的保留量 —— 这也是配方 1 必须提前的原因。
 
 ## 更正一：LMR 可以改，之前失败纯粹是"写入时机"
@@ -81,27 +78,18 @@ RmInitAdapter: SEC2_DEBUG: late PMA extension status=0x0
 先前结论"不能把 LMR 写成 `0x28b`，否则 SEC2 booter 够不到高位 WPR（`0x65` 超时）"
 **是错的**。真正的变量是时机：几何写在第一次 `kgspPopulateWprMeta_HAL` 之后，booter
 用的仍是旧布局，于是 WPR 与 booter 认知不一致 → `kflcnWaitForHalt_TU102` 超时。
-把同一组值提前到第一次 populate 之前写入，booter 在 79.85 GiB 顶部的 WPR 上
-`status=0x0` 一次通过。这正是原作者说的 "small modification"。
+把同一组值提前到第一次 populate 之前写入，booter 对 79.85 GiB 顶部的 WPR
+`status=0x0` 正常加载。这正是原作者说的 "small modification"。
 
 自愈阶梯现在只在 `NV_ERR_TIMEOUT`（`0x65`，falcon 超时）时退回几何；其他状态码
-保持不动——booter 过了以后再改 CFG1/LMR，卡会整个会话起不来（实测过）。
+保持不动——booter 过了以后再改 CFG1/LMR，卡会整个会话起不来。
 
 ## 更正二：region 表不是"保持原样"，而是"别手改"
 
-配方 2 生效（LMR 提前写对）后，GSP 自己就生成了覆盖 80 GiB 的划分，无需也不应手工拉伸：
-
-```
-REGION[0] 0x0        - 0x140fffff     reserved=0x14100000 perf=0
-REGION[1] 0x14100000 - 0x13f400ffff   reserved=0x0         perf=20
-REGION[2] 0x13f4010000-0x13f6f0ffff   reserved=0x2f00000   perf=20
-REGION[3] 0x13f6f10000-0x13f6ffffff   reserved=0xf0000     perf=0
-REGION[4] 0x13f7000000-0x13ffffffff   reserved=0x9000000   perf=0
-```
-
-旧的"凭空造 16 GiB 尾部区 → GSP 拒表"是被 64 GiB 的 `perf=16` 划分绑住时的现象；
-现在连 `fbAddrSpaceSizeMb >= fbTotalMemSizeMb @ mem_mgr_gsp_client.c:122` 那条断言
-也不再出现（地址空间与容量一致了）。
+配方 2 生效（LMR 提前写对）后，GSP 按 LMR 自己生成覆盖 80 GiB 的划分，无需也不应
+手工拉伸。旧的"凭空造 16 GiB 尾部区 → GSP 拒表"是被 64 GiB 的 `perf=16` 划分绑住时
+的现象；现在连 `fbAddrSpaceSizeMb >= fbTotalMemSizeMb @ mem_mgr_gsp_client.c:122`
+那条断言也不再出现（地址空间与容量一致了）。
 
 ## 真正的墙：BAR1 与 `RMForceStaticBar1`
 
@@ -114,7 +102,7 @@ REGION[4] 0x13f7000000-0x13ffffffff   reserved=0x9000000   perf=0
 `AUTO`（键缺失时的默认）走另一条路：装不下只是 `NV_ERR_NOT_SUPPORTED`，
 调用方（`kern_bus_gh100.c` / `kern_bus_gm107.c`）把静态 BAR1 关掉继续启动。
 
-而这台机器的 `RMForceStaticBar1=1` 是**本项目构建脚本**为了 BAR1 P2P 写进去的
+`RMForceStaticBar1=1` 本身就是**本项目构建脚本**为了 BAR1 P2P 写进去的
 （`driver/build.sh` P2P 分支：`RMForceStaticBar1=1;RMPcieP2PType=1`）。所以：
 
 | 现象 | 根因 |
@@ -122,7 +110,7 @@ REGION[4] 0x13f7000000-0x13ffffffff   reserved=0x9000000   perf=0
 | 旧结果 `81920 / reserved 17011` 能起来 | WPR 在 63.4 GiB ⇒ 可见 FB ≈63.4 GiB 刚好塞进 64 GiB BAR1 |
 | WPR 移到顶部后 `RmInit` 回 `0x3E` | 可见 FB 79.2 GiB > 64 GiB BAR1，强制静态 BAR1 判死 |
 
-三张卡 BAR1 都是 64 GiB（rebar 上限，`CAP=0x001ffc00`），FB 80 GiB 时
+rebar 上限与熔丝无关，都是 64 GiB（`CAP=0x001ffc00`），FB 80 GiB 时
 "BAR1 ≥ FB" 不可能成立 ⇒ 09 只能放弃静态 BAR1（等价于原生 A100-80G 的行为）。
 
 ### 两侧都要处理
@@ -153,7 +141,7 @@ DWORD 键的 `data` 就是值本身，`nameOffset` 指向表尾 blob 里的 NUL 
 `RegistryDwordsPerDevice="pci=DDDD:BB:DD.F;..."` 也是可用的逐设备入口（`nvp->pRegistry`
 会一起打包），但 05/06/09 三张卡 device id 相同，只有 BDF 可分，故本项目选择了代码内改写。
 
-## `bBurned` 的判据本身有竞态（2026-11-21 观测）
+## `bBurned` 的判据本身有竞态
 
 `_kgspCmpDynGeomEval()` 只在 `bBurned == 0` 时抓一次快照，而它读的是 `CFG1`/`LMR` ——
 这两个恰好是**本驱动自己会写**的活寄存器，`_kgspCmpDynIsBurned()` 的判据又只是"当前 LMR
@@ -165,20 +153,20 @@ DWORD 键的 `data` 就是值本身，`nameOffset` 指向表尾 blob 里的 NUL 
 | 80 GiB stage 写之后 | `0x00000288`（本驱动写入的宽几何，与熔丝值同号） | `burned=1`，结论对，但 `CMP-DYN FUSES` 打印的是本驱动写入的值 |
 | 64 GiB stage 写之后 | `0x0000020b`（本驱动合成的 8 分区） | `burned=0`，一张确有富余分区的卡被判定为没有可用分区 |
 
-实测：2026-11-21 一次不带 `CMPEnable80G=1` 的启动（stage=64g），同一批卡、同一份熔丝，
-GPU0 报 `burned=1`，GPU1 报 `LMR=0x0000020b burned=0` —— 差别只在两张卡各自第一次
-eval 的时机。那一次 stage 本来就是 64g，`burned` 没参与决策，症状只是 dmesg 把本驱动的
-几何当作熔丝内容报告了出来；隐患在别处：
+不带 `CMPEnable80G=1` 的启动（stage=64g）里，同一批卡、同一份熔丝，GPU0 可以报
+`burned=1` 而 GPU1 报 `LMR=0x0000020b burned=0` —— 差别只在两张卡各自第一次 eval 的
+时机。stage 为 64g 时 `burned` 本来就不参与决策，症状只是 dmesg 把本驱动的几何当作
+熔丝内容报告了出来；隐患在别处：
 
 - `_kgspCmpDynNoteFailure()` 在 `bBurned == 0` 时直接返回，也就是说 **booter 超时后的
   自动降级台阶是以这个可能出错的位为前提的**：被判成未烧写的卡没有退路，只有那一次
-  geometry 可试。当天卡死的那次是 booter `0xffff`，不是 falcon 超时，本来就不走台阶，
-  所以这不是当天的病因，而是这条安全网的可信度问题。
+  geometry 可试。booter `0xffff` 那类卡死不是 falcon 超时、本来就不走台阶，所以这个位
+  的问题是这条安全网的可信度问题，而非那种卡死的病因。
 - `_kgspCmpDynAdjustRegistry()` 把静态 BAR1 降级也挂在同一位上（外加 `stage == 80G`），
   判错时该降的没降，退化为 GSP-RM 自己报的硬失败。
 
-要修得把判据与活寄存器解耦：从熔丝控制器的 `CMD_READ` 取真值（本文"只读采集"那节用的
-`ffprobe` 已经证明读得到 `0x00000288`，不依赖 BAR0 几何），或把快照固定在一个保证早于
+要修得把判据与活寄存器解耦：从熔丝控制器的 `CMD_READ` 取真值（本文"只读采集"一节的
+`ffprobe` 路径不依赖 BAR0 几何，可读到 `0x00000288`），或把快照固定在一个保证早于
 任何几何写的位置，并在日志里标明这个值究竟来自熔丝还是寄存器回读。
 
 ## 运行时开关（无需重编即可回退）
@@ -192,7 +180,7 @@ options nvidia cmp_pcie_gen=0 NVreg_EnableResizableBar=1 \
 ```
 
 驱动里 `_kgspCmpDynGeomEval()` 读不到这个键就直接把 stage 定为 `CMP_DYN_STAGE_64G`
-（即已验证的 64 GiB 布局，`CFG1=0x02779000 LMR=0x0000020b`，静态 BAR1 与 P2P 保留）。
+（即标准的 64 GiB 布局，`CFG1=0x02779000 LMR=0x0000020b`，静态 BAR1 与 P2P 保留）。
 删掉该键 + `update-initramfs -u` + 重启即可回到 64 GiB，不必重新编译驱动 —— 前提是当初
 的构建编译了这条路径。用 `--no-80g`（或 `CMPUNLOCKER_EXPERIMENTAL_80G=0`）装的构建把
 路径整个编译掉了（`CMP_DYN_ENABLE_80G` 为 0，烧写判据恒为假），那种情况下补这个键没有
@@ -200,25 +188,17 @@ options nvidia cmp_pcie_gen=0 NVreg_EnableResizableBar=1 \
 
 ## 验收
 
-```
-$ nvidia-smi --query-gpu=index,pci.bus_id,memory.total,memory.reserved,memory.free --format=csv,noheader
-0, 00000000:05:00.0, 65536 MiB, 626 MiB, 64911 MiB
-1, 00000000:06:00.0, 65536 MiB, 626 MiB, 64911 MiB
-2, 00000000:09:00.0, 81920 MiB, 726 MiB, 81194 MiB
-```
-
-- 单次 `cuMemAlloc(78 GiB)` 成功，`free` 78.88 → 0.88 GiB；整块 `cuMemsetD8(0xA5)` 后
-  在 `0x0`、`0x9c0000000`、`0x137ff00000` 三点各读回 1 MiB 全对；顶部 2 GiB 改写 `0x5A`
-  后三点读回全对 ⇒ 新放开的高位 16 GiB（烧进来的那对 FBP）读写无误。
-- 再要 1 GiB 干净地返回 `CUDA_ERROR_OUT_OF_MEMORY`(2)，释放后 `free` 回到 78.88 GiB。
-- ECC `Enabled`，volatile/aggregate 全部 0，`Remapped Rows: N/A`，整个 boot 无 Xid。
-- `cuCtxEnablePeerAccess(05 -> 06)` + 64 MiB 对端拷贝校验通过（P2P 未退化）。
+- 单次 `cuMemAlloc(78 GiB)` 整块写满后，在低位、中部与近顶部读回一致 ⇒ 新放开的高位
+  16 GiB（烧进来的那对 FBP）读写无误。
+- 超额分配干净地返回 `CUDA_ERROR_OUT_OF_MEMORY`(2)，释放后显存照常可用。
+- ECC `Enabled`，volatile/aggregate 全部 0，`Remapped Rows: N/A`，全程无 Xid。
+- `cuCtxEnablePeerAccess(05 -> 06)` + 64 MiB 对端拷贝校验通过 ⇒ 64 GiB 卡的 BAR1 P2P
+  不受影响。
 
 ## SM 与算力（09 随熔丝一起解到 108）
 
 `nvidia-smi -q -d compute` 在这个驱动上只打印 `Compute Mode`，看不到 SM 数，所以
-`tools/sm-probe.py` 用 CUDA driver API + 手写 PTX（机器上没有 nvcc 也能跑）从四个互相
-独立的角度交叉验证：
+`tools/sm-probe.py` 用 CUDA driver API + 手写 PTX 从四个互相独立的角度交叉验证：
 
 | 卡 | 解锁路径 | SM（CUDA 属性） | `%nsmid`（芯片自报） | 实际被调度的不同 SM | SM 编号 | L2 | 位宽 | 持续 FP32 | 每 SM |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -229,10 +209,10 @@ $ nvidia-smi --query-gpu=index,pci.bus_id,memory.total,memory.reserved,memory.fr
 - 探针是 `grid = SM × 8`、256 线程的自旋 kernel，每个 block 回报自己所在的 `%smid`。
   09 上 864 个 block 落在 108 个不同编号上、`0..107` 无空洞 ⇒ 驱动不是照着熔丝表虚报，
   那 34 个额外 SM 是真在干活的硅片。
-- 吞吐比值 `18.94 / 12.91 = 1.47`，SM 比值 `108 / 74 = 1.46`；每 SM 吞吐三张卡一致（±2%）；
-  持续 8 秒满载期间 SM 时钟稳在 1410 MHz、`clocks_event_reasons.active=0x0`（不降频），
-  09 功耗 140 W 对 06 的 107 W —— 多出的 SM 按约 1 W/SM 线性增加功耗。
-- 逐线程确定性计算：09 上 221 184 个线程全部算对（`sm` 子命令 `check=OK`）。
+- 吞吐比值（18.94 / 12.91 = 1.47）与 SM 比值（108 / 74 = 1.46）一致；每 SM 吞吐三张卡
+  一致（±2%）；满载不降频（`clocks_event_reasons.active=0x0`）；09 对 06 的功耗差约
+  33 W，摊到多出的 34 个 SM 上约 1 W/SM，随 SM 数线性增长。
+- 逐线程确定性计算在全部线程上算对（`sm` 子命令 `check=OK`）。
 - 108 SM / 6912 CUDA / 40 MiB L2 / 5120-bit 正是 A100 PCIe 80 GB 的那一组值，与 09 的
   原生 `LMR=0x00000288`（=10240 MiB，10 GB 版熔丝）、`CAP2=0x0180001e` 同源；05/06 原生
   `LMR=0x00000208`（=8192 MiB）是真正的 8 GB 版，社区结论就是软解天花板 74 SM / 64 GiB。
@@ -244,8 +224,8 @@ $ nvidia-smi --query-gpu=index,pci.bus_id,memory.total,memory.reserved,memory.fr
 `sm-probe.py fb` 用"由下标决定的图案"铺满整块分配，再在设备端逐 word 重算比对，最后
 故意写坏 4 KiB 确认检查器真的会报（防"永远通过"的检查）：
 
-- 09：78.0 GiB = 20 937 965 568 个 word，**0 处不符**；写 1260 GB/s、读 967 GB/s；
-  注入的 4 KiB 精确报回 1024 个坏 word、首地址 `0x137ffff000` ⇒ 10 个 FBP 全部真实可用。
+- 09：78.0 GiB = 20 937 965 568 个 word，**0 处不符**；注入的 4 KiB 坏块被精确报回
+  （1024 个坏 word）⇒ 10 个 FBP 全部真实可用。
 - 05/06：各 63.0 GiB 同样 0 不符 ⇒ 09 的改动没有牵连两张 64 GiB 卡。
 
 ## 已知代价与后续

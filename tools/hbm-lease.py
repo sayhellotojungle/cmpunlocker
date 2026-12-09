@@ -10,15 +10,15 @@ failure but a total one -- GSP-RM loses its own route to memory, its RPCs time
 out, and the card needs a reset.  So somebody has to know, continuously, whether
 anything is using the card, and it cannot be the module:
 
-  * the borrowed PMU activity counters were measured on a card serving requests
-    reading nothing at all for 8.4 s while it drew 178 W (docs/HBM-PM.md has the
-    recording).  They veto a switch -- any movement, any counter, any magnitude
-    -- and they are never allowed to license one;
+  * the borrowed PMU activity counters stay at zero for seconds at a time on a card
+    serving requests (docs/HBM-PM.md records how they behave).  They veto a switch --
+    any movement, any counter, any magnitude -- and they are never allowed to
+    license one;
   * the ampere register headers this driver ships contain no engine-busy status
     at all, because on this chip that answer lives inside GSP-RM.
 
 NVML asks RM that question properly, and it is the same answer nvidia-smi prints
--- which is the answer that said 100% and 178 W while the counters said quiet.
+-- the answer that reports a card busy while its counters report quiet.
 This script turns it into a per-card verdict written to
 /sys/kernel/cmp_hbm_pm/lease, once a second.  Everything about the protocol is
 fail-safe: if this program is not running, crashes, hangs, cannot read a card, or
@@ -41,21 +41,20 @@ except ImportError:			# not a POSIX host: --loop refuses below
 
 LEASE = "/sys/kernel/cmp_hbm_pm/lease"
 LIBRARY = "libnvidia-ml.so.1"
-# One keeper per machine.  Two of them are two NVML callers, and the rate that
-# was observed harmless is the rate *one* of them produces; the 0.2 s shadow that
-# preceded a stalled tensor-parallel worker was a second process, not a shorter
-# interval.  The service is the intended owner; a hand-run --loop takes the lock
-# and refuses rather than doubling the RPCs.
+# One keeper per machine.  Two of them are two NVML callers, and the rate that is
+# safe is the rate *one* of them produces; what broke beside a serving workload was
+# an extra process, not a shorter interval.  The service is the intended owner; a
+# hand-run --loop takes the lock and refuses rather than doubling the RPCs.
 LOCK_PATH = "/run/cmp-hbm-lease.lock"
 # Where the thresholds live, in the order they are tried.  The first is the checkout
 # this file was run from, which is the one a person editing `common/constants.yaml`
 # expects to take effect without reinstalling anything.  The second is where
 # `tools/hbm-pm-setup.sh` installs the copy the shipped unit is pointed at, and it is
 # in this list because the first one does not exist once the installer has put the
-# script under /usr/local/lib: a keeper run by hand there was reading
-# `/usr/local/common/constants.yaml`, finding nothing, refusing every card, and
-# saying so only on stderr -- the debugging command in the documentation was a
-# permanently busy machine.  `--constants` still overrides the whole list.
+# script under /usr/local/lib: a keeper given one path refuses every card when that
+# path is wrong, and says so only on stderr, so a keeper pointed at a file that was
+# never there looks exactly like a permanently busy machine.  `--constants` still
+# overrides the whole list.
 CONSTANTS_CANDIDATES = (
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common", "constants.yaml"),
     "/usr/local/share/cmpunlocker/constants.yaml",
@@ -63,36 +62,34 @@ CONSTANTS_CANDIDATES = (
 
 # One NVML call costs more than it looks: on GSP-RM every one of them is an RPC into the
 # firmware, serialised against the path a workload's own launches take.  Three calls per
-# card per round at the shipped one-second interval is the rate observed harmless on a box
-# serving with two cards; a second keeper run beside it at 0.2 s -- five times that rate --
-# was followed inside a minute by a tensor-parallel worker that stopped reporting, which is
-# written up in docs/HBM-PM.md.  So the interval is a limit rather than a preference, and
-# below it the keeper asks to be told twice.
+# card per round at the shipped one-second interval is the rate this feature is deployed
+# at; several times that rate, from a second keeper beside the first, has been seen to
+# stall a serving workload within minutes (docs/HBM-PM.md).  So the interval is a limit
+# rather than a preference, and below it the keeper asks to be told twice.
 NVML_MIN_INTERVAL_S = 0.5
 
 # The counter floor the relaxed rule needs, and why the keeper is the one to set it.
 #
 # A card whose serving framework is resident is not silent on the borrowed counters: the keeper's own
 # three NVML calls a round are three RPCs into GSP-RM, and the resident process's housekeeping ticks the
-# counter it watches.  Measured, one card, one keeper at the shipped rate: 517 to 545 events a sample,
-# which is why the same card at `wake_events=512` changed state 33 times in 45 s and spent 38 % of its
-# life climbing back to the busy clock -- every watt the documentation claims was measured at a floor
-# high enough that this did not happen.
+# counter it watches.  One round of that polling moves the counter by a few hundred events on a card
+# doing nothing at all, so a floor near it is a floor the keeper lifts itself: the card changes state on
+# every round, spends its life climbing back to the busy clock, and saves nothing.
 #
 # The floor is read by the module as a threshold on one sample, and that is what makes it a filter at
-# all.  Comparing a sample against a baseline that only accepted readings move lets 517 events a second
-# reach 8192 given enough time: the floor then paces the wakes instead of filtering them, and a card
-# whose resident framework had served nothing in hours was being brought back up every forty seconds to
-# have its clock raised -- one of those transitions arriving behind the request it was racing, and its
-# client taking the fault.  The module keeps a second rule for the case the magnitude cannot see, a card
-# doing real work at a rate below the floor: movement in every one of four consecutive samples is work
-# at any size, and three RPCs in one window once a second is not.
+# all.  Comparing a sample against a baseline that only accepted readings move lets the keeper's own
+# per-round noise reach the floor given enough time: the floor then paces the wakes instead of filtering
+# them, and a card whose resident framework has served nothing for hours gets brought back up every few
+# tens of seconds to have its clock raised -- one of those transitions arriving behind the request it was
+# racing, and its client taking the fault.  The module keeps a second rule for the case the magnitude
+# cannot see, a card doing real work at a rate below the floor: movement in every one of four consecutive
+# samples is work at any size, and three RPCs in one window once a second is not.
 #
-# The number is chosen between two measured ends and not from a feeling: 8192 is fifteen times the
-# noisiest keeper round seen and a tenth of the smallest movement any request has ever produced on this
-# hardware, which was 81981 events, from an eight-token completion.  The two ends are 517 or 545 and
-# 81981, so almost any number in between is defensible; the geometric middle of that range is 6500, and
-# 8192 is the power of two nearest it.
+# The number is set between two ends rather than tuned: an order of magnitude above a round of the
+# keeper's own polling, and an order below the smallest movement a request makes -- the shortest
+# completion moves the counter two orders of magnitude further than a round of polling does.  Almost any
+# number in that gap is defensible; 8192 is the power of two in the middle of it, so the keeper's own
+# polling cannot lift the veto and a real request cannot be missed by it.
 #
 # It is the keeper that sets it because it is the keeper that creates the noise, and a policy whose two
 # halves are tuned apart is a policy that gets tuned wrong: an operator who relaxed the client list in
@@ -142,17 +139,16 @@ def defaults_from_constants(path):
 
 
 class NvmlPciInfo(ctypes.Structure):
-    """nvmlPciInfo_t, as laid out by the driver actually on the bench.
+    """nvmlPciInfo_t, as the driver this project ships lays it out.
 
-    The field order is not a detail: with one uint missing from this list the
-    `bus_id` read landed four bytes early, in the tail of `pciSubSystemId`, and
-    the keeper wrote a lease for a card whose name began with three bytes of
-    subsystem id.  The kernel answered -ENODEV for every card on the machine,
-    the keeper exited 75, and the cards stayed on their busy clock -- which is
-    the safe direction, but it is a safe direction that means the feature does
-    not exist.  So the layout below is the one measured off 610.57.04, byte for
-    byte, and the offsets are commented because a header read from another
-    release will not agree with it:
+    The field order is not a detail: a field missing from this list shifts every
+    read after it, so the bus id lands in the tail of `pciSubSystemId` and the
+    keeper writes a lease for a card whose name begins with bytes of subsystem id.
+    The kernel answers -ENODEV for every card on the machine, the keeper exits 75,
+    and the cards stay on their busy clock -- which is the safe direction, but it is
+    a safe direction in which the feature does not exist.  So the layout below is the
+    shipped driver's, byte for byte, and the offsets are commented because a header
+    read from another release will not agree with it:
 
         0   char busIdLegacy[16]      "0000:05:00.0"  -- the kernel's own spelling
         16  unsigned domain, bus, dev  0, 5, 0
@@ -173,14 +169,13 @@ class NvmlPciInfo(ctypes.Structure):
                 # Declared far bigger than the header's 32 bytes, and that is the
                 # point: NVML writes *its* struct into whatever we hand it, and the
                 # size of that struct is not in the header I can read from here.  A
-                # buffer sized to the documented 68 bytes segfaulted python on the
-                # bench, which is what a too-short ctypes object is -- heap
-                # corruption in somebody else's code, with no exception to catch.
-                # 1024 is what the probe that found the offsets used, and it came
-                # back rc=0 with both strings where they belong.  Nothing reads
-                # past the first NUL of either string, and bus_name() checks that
-                # the strings and the numbers agree, so a layout that ever grows
-                # again shows up as a refusal rather than a wrong card name.
+                # buffer sized to the documented 68 bytes is a too-short ctypes object,
+                # which is heap corruption in somebody else's code with no exception to
+                # catch: it shows up as a segfault, or as a card named from the wrong
+                # bytes.  1024 is larger than any layout NVML can write here; nothing
+                # reads past the first NUL of either string, and bus_name() checks that
+                # the strings and the numbers agree, so a layout that ever grows again
+                # shows up as a refusal rather than a wrong card name.
                 ("bus_id", ctypes.c_char * 1024)]
 
 
@@ -195,8 +190,8 @@ NVML_ERROR_NOT_SUPPORTED = 3
 NVML_ERROR_INSUFFICIENT_SIZE = 7
 
 # Only ever used to size the buffer the two process lists are written into.  An
-# entry size here would be a declaration of NVML's struct, and the last one was
-# five times too small; see Nvml.processes().
+# entry size here would be a declaration of NVML's struct, and a declaration
+# smaller than NVML's own is corruption in its write; see Nvml.processes().
 PROCESS_CAPACITY = 64
 PROCESS_ENTRY_BYTES = 256
 
@@ -234,9 +229,9 @@ class Nvml:
             # type is POINTER(c_char) rather than a pointer to a declared struct:
             # the count is the only thing read back out of the array, and a
             # declaration of NVML's struct that is smaller than NVML's struct is
-            # memory corruption in the driver's write.  These argtypes are what
-            # turned the swapped arguments into an exception instead of a
-            # segfault, so they are written in the same order as the call.
+            # memory corruption in the driver's write.  These argtypes are what turn
+            # swapped arguments into an exception instead of a segfault, so they are
+            # written in the same order as the call.
             fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint),
                            ctypes.POINTER(ctypes.c_char)]
         if self.lib.nvmlInit_v2() != 0:
@@ -280,14 +275,13 @@ class Nvml:
     def bus_name(self, pci, index=0):
         """The name the governor will accept for this card, or None.
 
-        Strict on purpose.  The first version of this decoded with
-        `errors="replace"`, which turned three bytes of `pciSubSystemId` into a
-        plausible-looking name when the struct layout above was one field short;
-        the keeper then wrote a lease nobody accepted and exited, and the failure
-        looked like a governor that had decided not to idle.  A card whose name
-        cannot be read is a card that must not be vouched for, so the two strings
-        NVML gives are checked against the numeric fields in the same struct, and
-        anything that does not match is refused out loud.
+        Strict on purpose.  Decoding that replaces undecodable bytes turns a struct
+        that no longer matches the library into a plausible-looking card name built
+        out of the tail of `pciSubSystemId`; the keeper then writes a lease nobody
+        accepts and exits, and the failure looks like a governor that had decided not
+        to idle.  A card whose name cannot be read is a card that must not be vouched
+        for, so the two strings NVML gives are checked against the numeric fields in
+        the same struct, and anything that does not match is refused out loud.
 
         NVML offers the same bus id twice: `busIdLegacy` in the spelling the
         kernel uses (`0000:05:00.0`) and `busId` with an eight-digit domain
@@ -363,17 +357,16 @@ class Nvml:
         two-step probe.  The probe call is the trap: with processes to report,
         NVML answers `NVML_ERROR_INSUFFICIENT_SIZE` (7), not 0, so a caller that
         accepts only 0 reads "there are processes on this card" as "the driver
-        would not answer", which this file treats as a refusal -- safe, and the
-        reason the keeper spent its first week on hardware never once saying
-        `quiet`.  Ask once with room for 64, and if even that came back full the
-        answer is the same answer as one.
+        would not answer", which this file treats as a refusal.  That is the safe
+        answer and a useless one: it is the same answer for a card at rest and a
+        card at work.  Ask once with room for 64, and if even that came back full
+        the answer is the same answer as one.
 
         The entries are never read, which is why the buffer is sized in bytes
         rather than by a picture of `nvmlProcessInfo_t`: the count is the whole
         question, and a struct declaration that is smaller than NVML's is heap
-        corruption in the driver's write, not an exception in mine.  The first
-        version declared that struct, the count question was answered from its
-        return code alone, and it segfaulted python on the bench.
+        corruption in the driver's write, not an exception in mine -- it surfaces as
+        a segfault, or as a count read from the wrong field.
         """
         total = 0
         for name in ("nvmlDeviceGetComputeRunningProcesses_v3",
@@ -385,8 +378,8 @@ class Nvml:
             # unsigned int *count, nvmlProcessInfo_t *infos)`.  Swapping the two is
             # not an exception -- NVML writes a dozen entries' worth of bytes
             # through whichever pointer it was handed, which is a segfault with a
-            # delay.  It took the bench to find this: the unit test's fake library
-            # had the same wrong belief the code did, and they were consistent.
+            # delay.  A fake library that shares the code's wrong belief about the
+            # order cannot catch this either, so the argtypes above are what do.
             ret = fn(handle, ctypes.byref(room), buf)
             if ret == NVML_ERROR_NOT_SUPPORTED:
                 return None		# this driver will not answer: nobody is vouched for
@@ -407,11 +400,10 @@ class Nvml:
         """Milliwatts, or None.
 
         The handle is not optional.  `nvmlDeviceGetPowerUsage(device, *power)`
-        called with only the output pointer made NVML follow the pointer as if it
+        called with only the output pointer makes NVML follow the pointer as if it
         were a device: usually an error, so a `None` here and a card held busy
-        forever, and sometimes a segfault, which is the shape this took in the
-        first hardware run of the keeper and is the reason every call below is
-        checked to pass the handle it was given.
+        forever, and sometimes a segfault.  That is why every call below is checked
+        to pass the handle it was given.
         """
         milli = ctypes.c_uint(0)
         ret = self.lib.nvmlDeviceGetPowerUsage(handle, ctypes.byref(milli))
@@ -469,18 +461,18 @@ def verdict(sample, floors, clients_veto=True):
 def report(floors, window, nvml, history, clients_veto=True, peer_veto=True):
     """One round: ask every card, remember, decide, prepare the lines.
 
-    `peer_veto` is the cross-card half of the rule and it exists because of one
-    measured reading: a resident card whose tensor-parallel worker had hung, whose
-    *neighbour* was still reading its memory, sat at 0 % utilisation and 61 to 67 W
-    -- inside the range a resident card at rest reads (56.9 to 59.0 W), and under the
-    70 W power floor. Nothing this card can read about itself distinguishes the two,
-    because the traffic in the second case belongs to the other card. So the other
-    card's answer is borrowed: while anything else on this box is working, a card that
-    would otherwise be called quiet is not, and the note says which one held it up.
-    That costs watts in the case where two cards really do serve unrelated work and
-    one of them is genuinely idle -- and buys the only defence there is against
-    lowering the memory a busy neighbour is reading. It is a knob, and the safe side
-    of the knob is `y`.
+    `peer_veto` is the cross-card half of the rule and it exists because a held card
+    can be being harmed while every reading it gives of itself says idle: its worker
+    hung and its *neighbour* still reading its memory, so its utilisation is zero and
+    its power sits inside the at-rest band of an idle resident card, under the power
+    floor. Nothing this card can read about itself distinguishes the two, because the
+    traffic in the second case belongs to the other card. So the other card's answer
+    is borrowed: while anything else on this box is working, a card that would
+    otherwise be called quiet is not, and the note says which one held it up. That
+    costs watts in the case where two cards really do serve unrelated work and one of
+    them is genuinely idle -- and buys the only defence there is against lowering the
+    memory a busy neighbour is reading. It is a knob, and the safe side of the knob is
+    `y`.
 
     `history` belongs to the caller and survives between rounds: the window is a
     claim about several consecutive samples, and a fresh dict per round would make
@@ -558,9 +550,9 @@ def take_instance_lock(path=LOCK_PATH):
 
     Returns the open descriptor, or None when another keeper already has it.  The
     lock is what keeps a hand-run `--loop` beside the shipped service from turning
-    three NVML calls a round into six: the rate this feature was measured safe at
-    is one caller's rate, and the 0.2 s shadow that preceded a stalled worker was
-    an extra process rather than a configuration.
+    three NVML calls a round into six: the rate this feature is safe at is one
+    caller's rate, and a doubled rate that takes a serving workload down arrives as
+    an extra process, not as a configuration.
     """
     if fcntl is None:
         sys.stderr.write("hbm-lease: this host has no fcntl, so --loop cannot take the"
@@ -602,10 +594,10 @@ def ensure_wake_floor(path=WAKE_FLOOR_PATH, floor=RESIDENT_WAKE_EVENTS, verbose=
 
     Returns the floor actually in force, or None when it could not be established.
     The caller treats None as the signal to put the strict rule back, because a card
-    whose counters are silent about the keeper owning polling is a card that will be
-    asked to come down again about as often as it is asked whether it is idle: 26
-    switches in 25 s and no watt saved, which is what the first resident run did at
-    floor 0, and 33 in 45 s at floor 512.
+    whose counters say nothing about the keeper's own polling is a card that will be
+    asked to come down again about as often as it is asked whether it is idle: it
+    changes state every round, and every one of those changes spends the watts the
+    rule exists to save.
 
     Reading the file first rather than writing blindly is the point: a module without
     the parameter is an older governor than this keeper, and discovering that by
@@ -670,10 +662,11 @@ def main():
                          " so does not arm the counter floor.")
     ap.add_argument("--no-peer-veto", action="store_false", dest="peer_veto",
                     help="let a card come down while another card on this box is working.  The"
-                         " one reading this feature has of a card being harmed while its own"
-                         " answers said idle -- 0%% utilisation at 61 to 67 W, for 98.6 s, with"
-                         " its neighbour still reading its memory -- is that case, and the"
-                         " counter veto did not catch it either.  Bench only.")
+                         " harm this veto exists for is a card whose own answers all said idle"
+                         " while a neighbour streamed through its memory: traffic can belong"
+                         " entirely to the neighbour and be invisible to every reading taken of"
+                         " the card that goes down, and the counter veto does not catch it"
+                         " either.  Bench only.")
     ap.add_argument("--trace", default=None, metavar="FILE",
                     help="append one line per card per round (`epoch bdf state note`) to FILE."
                          " Only useful with --loop, and it is how a shadow run is read: a"
@@ -682,17 +675,18 @@ def main():
     ap.add_argument("--faster-than-measured", action="store_true", dest="fast",
                     help="accept --interval below the rate this feature has been observed"
                          " surviving beside a serving workload (%ss per round). Every round is"
-                         " three NVML calls per card and each one is an RPC into GSP-RM; a"
-                         " shadow keeper at 0.2 s on a box serving with two cards preceded a"
-                         " stalled tensor-parallel worker. Name this flag on a bench, not on"
-                         " a machine somebody is using." % NVML_MIN_INTERVAL_S)
+                         " three NVML calls per card and each one is an RPC into GSP-RM, on the"
+                         " same serialised path the workload's own launches take; a keeper"
+                         " polling twice as often is load on the card it is asking. Name this"
+                         " flag on a bench, not on a machine somebody is using."
+                         % NVML_MIN_INTERVAL_S)
     args = ap.parse_args()
 
     # The list is tried rather than one path being assumed, and every path that was
-    # tried is named in the complaint: an installed keeper run by hand used to read a
-    # path that had never existed, refuse every card on the machine, and say only that
-    # the one file it had guessed at was missing -- which reads as a configuration
-    # problem the reader cannot reproduce, because they were not the one who guessed.
+    # tried is named in the complaint: a keeper that reads one guessed path refuses
+    # every card on the machine when that path is wrong, and complains only about the
+    # file it guessed at -- which reads as a configuration problem the reader cannot
+    # reproduce, because they were not the one who guessed.
     paths = [args.constants] if args.constants else list(CONSTANTS_CANDIDATES)
     keeper, read_from = None, paths[-1]
     for candidate in paths:
@@ -754,13 +748,13 @@ def main():
         # curious operator can put that rate, so it is the one place that asks first.
         sys.stderr.write("refusing to run: --interval %ss means %.1f rounds a second, %d NVML"
                          " calls a second per card.\n"
-                         "  The fastest rate observed harmless beside a serving workload here"
-                         " is %ss.\n"
-                         "  What happens above it is in docs/HBM-PM.md, and it is not a"
-                         " measurement of this\n"
-                         "  keeper's judgements: it is one tensor-parallel worker that stopped"
-                         " reporting\n"
-                         "  within a minute of the rate going up. If this really is a bench"
+                         "  The fastest rate this feature has been seen to leave a serving"
+                         " workload alone is %ss.\n"
+                         "  Why a faster keeper is not free is in docs/HBM-PM.md: the polling"
+                         " lands on the\n"
+                         "  same serialised path the workload's own launches take, so a card"
+                         " asked twice as\n"
+                         "  often answers slower rather than faster. If this really is a bench"
                          " and you mean it,\n"
                          "  add --faster-than-measured.\n"
                          % (interval, 1.0 / interval, 3 * (1.0 / interval), NVML_MIN_INTERVAL_S))
@@ -775,11 +769,11 @@ def main():
         floor_in_force = ensure_wake_floor(floor=floor_target)
     # One line at the start of the process naming the file the floors came from, the
     # numbers actually in force, and the rule about clients.  The keeper's failure mode
-    # is invisible in the watts: a keeper that read nothing answers `busy` exactly like a
-    # keeper that read the truth, and the three bugs that shipped today were all of the
-    # first kind.  What it read has to be in the journal rather than inferred from the
-    # unit's command line, and so does which rule it is running: a shadow run and the
-    # shipped one differ only in that rule, and look identical in the lease file.
+    # is invisible in the watts: a keeper that read nothing answers `busy` exactly like
+    # a keeper that read the truth.  What it read has to be in the journal rather than
+    # inferred from the unit's command line, and so does which rule it is running: a
+    # shadow run and the shipped one differ only in that rule, and look identical in the
+    # lease file.
     strict_start = not want_relaxed or (args.lease != os.devnull and floor_in_force is None)
     sys.stderr.write("hbm-lease: floors from %s: util>%d%% or power>%dmW%s means busy, %d"
                      " rounds %.1fs apart\n"

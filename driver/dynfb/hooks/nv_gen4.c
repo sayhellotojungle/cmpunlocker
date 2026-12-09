@@ -51,9 +51,9 @@
  *
  * A card that does not reach that target keeps whatever the link did train, down to
  * but not below Gen3, and only a link that cannot hold Gen3 goes back to the Gen2
- * recipe.  The target is the card's own ceiling, not the link's: on this bench the
- * burned card's fuses allow Gen4 while the bridge above it is a Gen3 link upstream,
- * so Gen3 is the steady state to aim the link at even when Phase C reports a miss.
+ * recipe.  The target is the card's own ceiling, not the link's: a burned card's
+ * fuses can allow Gen4 while the bridge above it is a Gen3 link upstream, in which
+ * case Gen3 is the steady state to aim the link at even when Phase C reports a miss.
  * Dragging a trained 8 GT/s link back to 5 GT/s because it is not 16 GT/s throws
  * away bandwidth for no safety.  "Down to but not below Gen3" is a floor on the
  * *fallback* as much as on the partial success: the highest rung a walk stood on is
@@ -558,8 +558,8 @@ nv_cmp170hx_gen4_post(nv_state_t *nv)
         // settled, not merely one that was requested.
         msleep(250);
 
-        // ---- Phase B: the PHY-init block the VBIOS skips, values as the A100
-        // DevInit leaves them, verified on the bench.
+        // ---- Phase B: the PHY-init block the VBIOS skips, at the values the A100
+        // DevInit leaves them at.
         if (cmp_pcie_e1 != 0)
         {
             writel(0x00000014U, bar0 + 0x88ce4);           // XP_EQ_CONFIG_4 presets

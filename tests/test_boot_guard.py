@@ -11,11 +11,12 @@ box into its own rollback instead of sitting there.
 What this checks is the seam a reboot cannot check afterwards.  The first version of the
 marker file stored a timestamp with a space in it, which meant the marker could not be
 read by the code that was going to act on it, and the rollback it was supposed to trigger
-never ran on any of the three boots it was tested against.  So the sequence here is the
-real one: break the boot path on purpose, boot the box three times in a directory, and
-require the state that was good to be back byte for byte.  The guard unit is checked here
-too, because a unit file with no ``[Install]`` section is static, and a static unit never
-runs at boot, which is the second version of this script's silent failure.
+never ran at all, on any boot, because the reader died before reaching it.  So the
+sequence here is the real one: break the boot path on purpose, boot the box three
+times in a directory, and require the state that was good to be back byte for byte.
+The guard unit is checked here too, because a unit file with no ``[Install]`` section
+is static, and a static unit never runs at boot, which is the second version of this
+script's silent failure.
 """
 import os
 import re
@@ -181,13 +182,13 @@ def test_one_kernel_boot_spends_one_try(tmp_path):
 @pytest.mark.skipif(os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
                     reason="only a posix non-root user honours a directory it should not write")
 def test_a_counter_that_cannot_be_written_says_so_rather_than_reassuring_everyone(tmp_path):
-    """The exact way this guard failed on real hardware, and the reason it now exits 1.
+    """How this guard failed on real hardware, and the reason it now exits 1.
 
-    It printed "boot 1 of 2" while the file on disk kept tries=0: the unit had been
-    started before the root was remounted read-write, so the write went nowhere and
-    nothing announced it, and the boot that needed the rollback got none.  A guard that
-    cannot count has to be the loudest thing in the log that morning, and it must not
-    start restoring from a count it does not have.
+    It printed a boot count to the console while the file on disk kept tries=0: the unit
+    had been started before the root was remounted read-write, so the write went
+    nowhere and nothing announced it, and the boot that needed the rollback got none.  A
+    guard that cannot count has to be the loudest thing in the log that morning, and it
+    must not start restoring from a count it does not have.
     """
     box = Box(tmp_path)
     assert box.run("begin", "unwritable").returncode == 0
@@ -258,8 +259,9 @@ def test_the_last_try_arms_the_panic_it_claims_or_says_which_part_is_missing(tmp
     source = GUARD.read_text(encoding="utf-8")
     # Every write into /proc/sys goes through one guarded form: three in the rollback and
     # the loop that arms them.  A bare redirect there is not cosmetic -- bash reports a
-    # failed redirect on its own stderr, which on this box means the serial console of a
-    # boot that nobody is watching, next to a log line that then claims success.
+    # failed redirect on its own stderr, which on a headless machine means the serial
+    # console of a boot that nobody is watching, next to a log line that then claims
+    # success.
     bare = [line.strip() for line in source.splitlines()
             if re.search(r"^\s*echo .* > /(proc/sys/kernel|\$\{)", line)]
     assert not bare, "written with a bare redirect: %r" % bare[:3]

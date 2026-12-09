@@ -24,8 +24,9 @@
 #
 # The marker is a file in /etc, not in /run: /run is a tmpfs and would be empty by the
 # time the next boot looked for it, which is the exact boot this is about.  It cannot be
-# in the home directory of whoever armed it either, because on this bench /root is where
-# a hand cleanup found it last.
+# in the home directory of whoever armed it either: that is where a hand cleanup looks
+# first, and a marker that has been tidied away is a guard that never fires and never
+# says so.
 set -u
 
 # Everything this script reads or writes lives under one root, so the rollback can be
@@ -73,10 +74,10 @@ log() {
 }
 
 field() {
-    # Reading the marker without sourcing it.  An armed field holds "2026-12-04 10:03:42",
-    # and a file that cannot be sourced with a space in a value is a marker that fails
-    # the one time it matters: the first version of this script did exactly that, and its
-    # rollback silently never ran on all three simulated boots.
+    # Reading the marker without sourcing it.  An armed field holds a timestamp, with a
+    # space in the value, and a file that cannot be sourced with a space in a value is a
+    # marker that fails the one time it matters: the rollback does not run, and nothing
+    # on the console says it did not.
     local key=$1
     [[ -f "${MARK}" ]] || return 1
     sed -n "s/^${key}=//p" "${MARK}" | tail -1

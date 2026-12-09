@@ -452,16 +452,15 @@ elif [[ -r /sys/kernel/cmp_hbm_pm/status ]]; then
         # it.  Both directions have to be reported, because both are silent.
         #
         # `stale` is matched with its leading space because that is how the status file
-        # prints it -- `lease 74825 ms busy stale clients65` -- and an answer that has aged
+        # prints it -- `lease <n> ms busy stale clients<n>` -- and an answer that has aged
         # out is a keeper that stopped answering while the card kept the state it was last
         # told, which is the one case where reading the note alone would be reassuring.
         if hbm_says 'lease none' || hbm_says ' stale'; then
             # "Is the keeper meant to be here" is not the same question as "is it alive
             # this instant".  A keeper that fails every round -- no NVML, no card it can
             # name, a thresholds file it cannot read -- spends most of its life
-            # `activating` behind RestartSec, which is precisely the state the three
-            # keeper bugs that shipped today lived in, and `is-active` files that away
-            # as an absent keeper.  What says somebody asked for this feature is the
+            # `activating` behind RestartSec, and `is-active` files that away as an
+            # absent keeper.  What says somebody asked for this feature is the
             # unit being installed, so that is the gate, and the state is printed
             # rather than used to decide which paragraph the operator deserves.
             keeper_meant=0
@@ -478,10 +477,10 @@ elif [[ -r /sys/kernel/cmp_hbm_pm/status ]]; then
                 # ago has not been given the chance to be answered yet.
                 #
                 # Every card has to be answered, and answered *currently*: a lease is
-                # printed with its age and its verdict, so `lease 4775 ms quiet stale`
-                # matches a test that only looks for a dated lease and congratulates a
-                # keeper that died a minute ago.  This check was written to catch
-                # exactly that and did not, until it was run against the failure.
+                # printed with its age and its verdict, so `lease <n> ms quiet stale`
+                # matches a check that only looks for a dated lease and congratulates a
+                # keeper that died a minute ago.  What has to be required is an
+                # unexpired answer, not merely a dated one.
                 sleep 3
                 hbm_recheck="$(timeout 15 cat /sys/kernel/cmp_hbm_pm/status 2>&1 || true)"
                 if ! printf '%s\n' "${hbm_recheck}" | grep -qE '^[0-9a-f]{4}:'; then
@@ -493,10 +492,8 @@ elif [[ -r /sys/kernel/cmp_hbm_pm/status ]]; then
                         grep -qE 'lease none|lease [0-9]+ ms .* stale'; then
                     err "cmp-hbm-lease.service is installed (state: $(systemctl is-active cmp-hbm-lease.service 2>&1), restarted $(systemctl show -p NRestarts --value cmp-hbm-lease.service 2>&1) times) and a card still has no current answer, which is a keeper that cannot read something rather than a machine with an idle card on it."
                     err "journalctl -u cmp-hbm-lease.service -b names the card it could not"
-                    err "identify or the reading it could not take.  Three failures like this"
-                    err "shipped at once, and every one of them looked like the warning this"
-                    err "block otherwise prints: docs/HBM-PM.md, under \"What has been"
-                    err "checked\", is the record of that."
+                    err "identify or the reading it could not take.  The shapes this failure"
+                    err "takes are listed in docs/HBM-PM.md, under \"What has been checked\"."
                 else
                     ok "The keeper is answering: every card holds a dated, unexpired lease"
                 fi
@@ -507,8 +504,8 @@ elif [[ -r /sys/kernel/cmp_hbm_pm/status ]]; then
             fi
         elif hbm_says 'lease waived'; then
             warn "lease_ms=0: the governor is deciding to idle a card on its borrowed counters"
-            warn "alone.  Those were measured reading nothing for 8.4 s on a card serving"
-            warn "requests at 178 W, so this is a bench setting and not a way to run a box."
+            warn "alone.  Those counters can stay at zero for seconds while a card serves requests,"
+            warn "so this is a bench setting and not a way to run a box."
         fi
         # The other way the two halves of this feature can disagree: the governor is
         # loaded, so the install asked for it, but the driver that is installed never got

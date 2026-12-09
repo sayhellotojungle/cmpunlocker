@@ -19,7 +19,7 @@ ENABLE_GEN4="${CMPUNLOCKER_EXPERIMENTAL_GEN4:-1}"
 # through, and dropping the key alone (no rebuild) is enough to leave a card alone,
 # because the governor reports "refresh access closed" and stays out.
 ENABLE_HBM_PM="${CMPUNLOCKER_HBM_PM:-1}"
-# Asks the A100 face for its Booter transactions; off until measured on the box.
+# Asks the A100 face for its Booter transactions; off until it has been exercised on hardware.
 ENABLE_A100_BOOTER="${CMPUNLOCKER_A100_BOOTER:-0}"
 # The ECC writes are the part of the A100 experiment that changes what the memory
 # controller thinks the layout is, so it has its own key: turning it off (no

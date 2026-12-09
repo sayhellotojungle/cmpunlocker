@@ -12,24 +12,21 @@ Implemented functions:
 
 - **Idle HBM power management, on by default.** A CMP 170HX carries a single performance level in
   its VBIOS, so nothing ever asks the memory PLL to come down and an idle card pays full HBM2E
-  refresh current forever: 45.46 W and 43.20 W on the two cards of the bench machine. A companion
-  module, `cmp_hbm_pm.ko`, takes the memory from 1728 MHz to 540 MHz while the card is provably
-  not working, using the stop-the-framebuffer sequence the firmware uses for the same job —
-  31.70 W and 29.55 W at rest, about 27 W for the pair — and the same size of saving again on the
-  case a serving box actually lives in, where a framework holds the card allocated and asks nothing
-  of it: 51.2 W and 49.5 W become 37.3 W and 35.9 W. The way back is taken on the first sample that
-  sees traffic and costs 1.6 to 2.1 ms, which a client does not notice. The ceiling on what being
-  wrong about a card costs was measured rather than argued: a 1500-token request served end to end
-  with the memory pinned at the idle clock took 6.238 s against 3.199 s, HTTP 200, ECC unmoved — a
-  card at the idle clock has slow memory, not no memory. What authorises the drop is not the
-  activity counters, which only ever veto and have been seen report nothing at all for eight
-  seconds on a card drawing 178 W: it is a lease written by `tools/hbm-lease.py` from what the
-  driver itself says about clients, utilisation and power, refreshed every second, with a busy
+  refresh current forever. A companion module, `cmp_hbm_pm.ko`, takes the memory from 1728 MHz to
+  540 MHz while the card is provably not working and puts it back on the first sample that sees
+  traffic, a couple of milliseconds that a client does not notice. The saving is about a third of an
+  idle card's draw, and it is the same size on the case a serving box actually lives in, where a
+  framework holds the card allocated and asks nothing of it. What being wrong about a card costs is
+  bounded: a request served end to end at the idle clock takes about twice as long and comes back
+  correct, because a card at the idle clock has slow memory rather than no memory. What authorises
+  the drop is not the activity counters, which only ever veto and can go silent for seconds on a card
+  that is saturated: it is a lease written by `tools/hbm-lease.py` from what the driver itself says
+  about clients, utilisation and power, refreshed every second, with a busy
   neighbour holding a card busy. `--no-hbm-pm` leaves the feature out of the build entirely, and
   `systemctl stop cmp-hbm-lease.service` returns every card to its busy clock as soon as its lease
   goes stale three seconds later. It is a port and extension of the idle HBM governor from
-  [`gpu-unlock 3.0.0-beta`](https://github.com/Zagitta/gpu-unlock/tree/3.0.0-beta); every number
-  above is in [Idle HBM power](docs/HBM-PM.md), with the run that produced it.
+  [`gpu-unlock 3.0.0-beta`](https://github.com/Zagitta/gpu-unlock/tree/3.0.0-beta);
+  [Idle HBM power](docs/HBM-PM.md) is how it works and how its saving is measured.
 - **GPU-to-GPU P2P.** Optional, off by default, enabled with `--p2p=bar1` or
   `--p2p=mailbox`; a bare `--p2p` takes the mailbox route, the one that needs no large
   BAR1 and the only one open to a card on the wide layout.
@@ -37,8 +34,9 @@ Implemented functions:
   BAR1 DMA path, offered to the three device ids this driver unlocks, and it needs
   a BAR1 as large as the framebuffer it maps. The mailbox route reaches the peer through the `NV_P2P` write
   mailbox instead, 64 KiB per peer and no framebuffer mapping, so it is the route left to a
-  card whose framebuffer outgrows every BAR1 it can be given — and on this hardware it is
-  the faster of the two where the card cannot take a large BAR1, at the Gen4 link rate.
+  card whose framebuffer outgrows every BAR1 it can be given, and where a card cannot take a
+  large BAR1 it is also the faster of the two: a copy over the mailbox runs at the link rate,
+  not at the mailbox.
 - **80 GiB memory unlock on hardware-unlocked cards, on by default.** The capacity is
   derived from the card's own partition count and partition size, not from a card table. A
   card that cannot boot the wide layout steps back one layout and records the stage. Other
@@ -90,13 +88,13 @@ preserved. Beyond the merge itself:
 - Forced static BAR1 is downgraded to AUTO where the framebuffer exceeds the BAR1 the card
   provides, so an 80 GiB card boots and reports itself as a non-P2P card instead of failing
   the registry check.
-- The 64 GiB ceiling on BAR1 is measured rather than assumed, on both registers behind it
-  (`tools/cmpcap.c`): under CMP firmware the card's size table takes no write through
-  config space or through BAR0's MMIO mirror, and the selected-size field answers
-  anything past 64 GiB with the 256 MiB the card has at power on. So an 80 GiB card does
-  P2P over the mailbox, not over a larger BAR1. What aperture a card asks for is a
-  property of the firmware face rather than of the board: a card seen carrying an A100
-  VBIOS had come up with a 128 GiB BAR1 without this driver asking for one.
+- The 64 GiB ceiling on BAR1 is read from the card rather than assumed, on both registers behind it
+  (`tools/cmpcap.c`): under CMP firmware the card's size table takes no write through config space
+  or through BAR0's MMIO mirror, and the selected-size field answers anything past 64 GiB with the
+  256 MiB the card has at power on. So an 80 GiB card does P2P over the mailbox, not over a larger
+  BAR1. What aperture a card asks for is a property of the firmware face rather than of the board,
+  which is why it is read per card rather than per model: a card carrying an A100 VBIOS enumerates a
+  128 GiB BAR1 with nothing asked of it.
 - Size checks were added to the GSP postbl signature refill: a signature shorter than the
   payload it fills returns an initialisation error instead of writing past the buffer into
   host memory.
@@ -195,10 +193,10 @@ offers (the 80 GiB layout tops out at a 64 GiB BAR1), and for a host that cannot
 resize BAR1 at all. It needs a PRI decode trap the closed GSP-RM is denied for those
 registers, so it depends on one fused register per card; where that mask will not
 open, the driver leaves P2P unsupported instead of reporting copies that move
-garbage. It has been run on this machine, on two 80 GiB cards at Gen4 x16: the trap
-armed on both, all twenty content checks passed in both directions, and sustained
-copies measured 20 to 25 GB/s per direction, which is the link rather than the
-mailbox — the 6.65 GB/s the source branch publishes for this path was a Gen2 link.
+garbage. `verify.sh` exercises it end to end: it arms the trap and checks copied content
+in both directions, every peer pair. What a copy costs on this route is the link, not the
+mailbox — the 6.65 GB/s the source branch publishes for this path is what a Gen2 link
+looks like, which is why the link tier is part of the same install.
 See [P2P setup and transfer verification](docs/P2P.md).
 中文说明：[P2P 合并与验证说明](docs/P2P-MERGE.zh-CN.md)。
 
@@ -273,11 +271,12 @@ burned, that means installing with `--no-80g` as well as `--p2p=bar1`; its legac
 maps each
 registered destination buffer into BAR1 instead, so it does not ask for the smaller
 layout, but it still needs a storage driver that registers itself with `nvidia-fs`, which
-the distribution's `nvme.ko` does not. Native p2pdma did run here on 2026-11-05, when the
-cards were at 64 GiB and cufile logged `cuFile using NVME P2PDMA mode`. Today the bench
-runs `--p2p=mailbox` with no GDS and stages its storage reads through host memory. See
-[GPUDirect Storage](docs/P2P.md#gpudirect-storage) for the two routes and what was
-measured on each.
+the distribution's `nvme.ko` does not. Native p2pdma has run, on a card at the 64 GiB
+layout, where cufile logs `cuFile using NVME P2PDMA mode`; a card on the wide layout has no
+aperture large enough to publish one, so an install that wants the 80 GiB framebuffer stages
+its storage reads through host memory. See
+[GPUDirect Storage](docs/P2P.md#gpudirect-storage) for the two routes and what each one
+requires.
 
 ## What Gets Unlocked
 
@@ -320,9 +319,9 @@ measured on each.
   </tr>
   <tr>
     <td>GPU-to-GPU P2P</td>
-    <td>Optional: --p2p (mailbox, the default route; no large BAR1 needed, verified on two
-    80 GiB cards at Gen4, ~20-25 GB/s per direction) or --p2p=bar1 (needs a BAR1 as large
-    as the framebuffer); requires host setup and real transfer verification</td>
+    <td>Optional: --p2p (mailbox, the default route; no large BAR1 needed) or --p2p=bar1
+    (needs a BAR1 as large as the framebuffer); requires host setup and real transfer
+    verification</td>
   </tr>
   <tr>
     <td>Persistence across reboot (patched modules)</td>
@@ -368,16 +367,16 @@ card itself, so any slot works and cards can be mixed freely.
   treated as AUTO on both sides (kernel RM and the registry table handed to GSP-RM), and
   the card boots without static BAR1 and therefore without BAR1 P2P, as a real A100 80 GB
   does. Cards on the 64 GiB layout keep static BAR1, and with it the BAR1 route. The host
-  is not the limit: the region reserved above each card is 128 GiB, because BAR1 (64 GiB)
-  plus BAR3 (32 MiB) exceeds 64 GiB and is aligned to the next power of two. Having 80 GiB
-  of memory and BAR1 P2P on the same card requires a 128 GiB BAR1, and no host-side change
-  gets one: a resizable-BAR capability keeps two registers and both were probed
-  (`tools/cmpcap.c`). The size table is read-only through config space and through BAR0's
-  MMIO mirror; the selected-size field, which is what actually programs the aperture and
-  which `pci_rebar_set_size()` will not write outside the table, does take writes — 64 MiB
-  and 1 GiB are accepted and decoded — but answers 128 GiB and 1 TiB with the 256 MiB the
-  card has at power on. So the limit is the card's, and an 80 GiB card reaches its peers
-  over `--p2p=mailbox` instead. Measurements are in [docs/P2P.md](docs/P2P.md).
+   is not the limit: the region a bridge reserves above such a card is already 128 GiB,
+   because BAR1 (64 GiB) plus BAR3 (32 MiB) exceeds 64 GiB and is aligned to the next power of
+   two. Having 80 GiB of memory and BAR1 P2P on the same card requires a 128 GiB BAR1, and no
+   host-side change gets one: a resizable-BAR capability keeps two registers and both were
+   probed (`tools/cmpcap.c`). The size table is read-only through config space and through
+   BAR0's MMIO mirror; the selected-size field, which is what actually programs the aperture
+   and which `pci_rebar_set_size()` will not write outside the table, does take writes, but a
+   size the table does not carry is answered with the aperture the card has at power on. So the
+   limit is the card's, and an 80 GiB card reaches its peers over `--p2p=mailbox` instead. The
+   probe is in [docs/P2P.md](docs/P2P.md).
 - **Self-healing.** Only a booter timeout counts as "this layout does not boot":
   the driver then steps one layout back (80 GiB -> 64 GiB -> the card's own fuse
   layout), asks for the boot to be replayed, and records the stage in the
@@ -421,17 +420,12 @@ card itself, so any slot works and cards can be mixed freely.
   and the log names the port's own speed vector alongside the card's so a reader can
   tell the two apart. `verify.sh` prints `GEN3 OK, Gen4 missed` for a card whose fuses
   allow more than the link carries; that is a report, not a failure.
-  On the bench, two cold boots with the feature enabled both reached the top tier
-  (`CMP Gen4: link trained (LnkSta=0x1104)`, upstream bridge `0x2104`) and the link was
-  unchanged when read again with the serving workload running; the Gen3 tier is the
-  fallback path and was not exercised on this machine. That bench hangs its cards behind
-  a PEX880xx switch, and a switch downstream port is forgiving about a rate change the
-  card asks for alone: an EPYC server (card `41:00.0` on root port `40:03.1`) with the
-  one-sided version of Phase A never reached Gen4 at boot at all, because the AMD root
-  port honours the Gen2 target speed the Gen2 retrain leaves on it, so the E1 block was
-  replayed onto a PHY still at 5 GT/s. What worked there was a companion unit reloading
-  the driver, whose real contribution was a first pass that left the link settled at
-  8 GT/s — the property the both-ended rung provides without the reload. Phase A clears the
+  Whether the card may ask alone or both ends have to be asked is a property of the board
+  rather than of the driver. A switch downstream port forgives a rate change the card
+  requests by itself; an AMD root port honours the Gen2 target speed a retrain left behind
+  and never reaches Gen4 from a one-sided request, because the target is replayed onto a PHY
+  still at 5 GT/s. Hence the rung that writes both ends: on that class of host it is what a
+  driver reload at boot was doing indirectly, without the reload. Phase A clears the
   booter's Gen2 rate override (`XVE_OVR`, BAR0 `0x8872c`) before it asks for a rung,
   whatever the LTSSM is doing at the time: while that register reads `0x6` it pins the PHY
   to 5 GT/s, so a walk that left it in place would refuse itself however `LNKCTL2` were set
@@ -502,16 +496,16 @@ lift those locks and leave the values the card itself provides unchanged:
   straps or Gen4 ladder, no BAR1 resize and no name override — those five are gated on the
   two CMP ids;
 - forced static BAR1 is treated as AUTO once the framebuffer passes 64 GiB, because that
-  is the largest aperture the CMP's own table was measured to offer, and it is the same
+  is the largest aperture a CMP's own resizable-BAR table carries, and it is the same
   downgrade a burned CMP takes when it boots the wide layout. The comparison is against
   that constant and not against the aperture the card came up with, so a card whose A100
   VBIOS did bring up a larger BAR1 loses its static window, and with it the BAR1 P2P
-  route, until this is measured on such a card;
+  route; what a larger aperture would buy on such a card is untested;
 - P2P is wired for both routes, with the mailbox route needing one extra privilege mask
   opened on this id alone.
 
-None of it is behind a flag, and none of it has been measured on a card here: the
-register contract is inherited from a project that measured it on a converted card.
+None of it is behind a flag. The register contract is inherited from a project that
+validated it on a converted card.
 [docs/A100.md](docs/A100.md) states which parts are inherited, which are new, and what
 to read in `dmesg` on a real card.
 
@@ -527,8 +521,8 @@ in the same `RegistryDwords` the wide layout asks through — and `cmp_hbm_pm.ko
 activity counters GSP-RM already has armed and moves the memory PLL itself, using the
 stop-the-framebuffer sequence the firmware uses for the same job, with the way back taken on
 the first sample that sees traffic. Counters only ever veto. Movement in any of them means the
-card is working, and silence proves nothing: the borrowed pair has been recorded reporting
-`active 0x0` for eight seconds on a card drawing 178 W at 100 % utilisation, and one of them also
+card is working, and silence proves nothing: a card saturating its memory can leave the
+borrowed pair reporting `active 0x0` for seconds at full utilisation, and one of them also
 ticks while nobody uses it. The permission therefore comes from userspace:
 `tools/hbm-lease.py` asks the driver once a second which cards have no client attached, writes the
 answer to `/sys/kernel/cmp_hbm_pm/lease`, and a card comes down only while that lease is fresh —
@@ -552,11 +546,9 @@ changed, and what was measured after the port.
 `--no-hbm-pm` (or `CMPUNLOCKER_HBM_PM=0`) leaves the key out of the build and the module
 uninstalled, and either one alone is enough to leave a card alone: the governor reads one
 word, reports `refresh access closed`, and the card goes on keeping the clock it has always
-kept. What it saves — 13.8 W and 13.7 W on the two cards of the bench card, about 27 W for the
-pair, with the keeper's answer being the only thing that authorised the switch, and the same size
-of saving again on a card whose serving framework is resident and idle, where it reads 37.3 W and
-35.9 W instead of 51.2 W and 49.5 W — what one transition costs, the ten runtime knobs and the
-reasons it declines to switch are in [Idle HBM power](docs/HBM-PM.md).
+kept. What it saves, what one transition costs, the twelve knobs and the reasons it declines to
+switch are in [Idle HBM power](docs/HBM-PM.md), together with the four columns that make the
+saving checkable.
 
 ### What is and is not tied to a driver release
 

@@ -5,8 +5,8 @@
 # Before the modules load, because loading the modules is the thing that hangs, and an
 # order anywhere later means the unit is writing its verdict about a boot that has already
 # failed.  DefaultDependencies=no because the ordinary dependencies pull in the local
-# filesystem and the block device, which on this bench is a ZFS root whose import is
-# exactly the kind of thing that could be the thing that hangs.
+# filesystem and the block device, and a ZFS root's pool import is exactly the kind of
+# thing that could be the thing that hangs.
 #
 # After systemd-remount-fs.service, and this is the one ordering that is not about the
 # race: the counter lives in /etc, and a unit started before the root is remounted

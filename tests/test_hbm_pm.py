@@ -100,8 +100,8 @@ def test_the_borrowed_counters_are_read_and_never_written():
     RM thinks it owns, which is a much worse thing to discover from a wattmeter than
     a card that stays busy.  Note what this no longer claims: reading somebody else's
     counters is what makes a *refusal* cheap to check, not what makes an idle decision
-    trustworthy -- that half moved to the lease, below, when the counters were
-    measured reporting nothing at all on a card serving requests at 178 W.
+    trustworthy -- that half moved to the lease, below, because those counters go
+    silent on a card that is serving, at whatever utilisation it is serving at.
     """
     for name in ("cmp_pmu_counter_addr", "CMP_PMU_COUNT"):
         written = [line.strip() for line in MODULE.splitlines()
@@ -118,26 +118,27 @@ def test_the_counters_hold_a_veto_and_are_never_a_vote():
 
     Two designs failed here, in opposite directions.  The port's own treated every
     counter as traffic, and a card with a serving framework resident switched its
-    memory PLL three times a second because a counter that only completes the coverage
-    set ticks itself at 22 to 30 events a sample.  Restricting the wake decision to the
-    counters that watch the framebuffer request path stopped that churn -- and then
-    took the framebuffer away from a card at 100% utilisation, where both borrowed
-    counters had been read reporting `active 0x0` for 8.4 s and 19.5 s stretches.  A
-    counter that cannot see a workload is not evidence of its absence.
+    memory PLL over and over because a counter that only completes the coverage set
+    ticks itself, by a few tens of events, on every sample.  Restricting the wake
+    decision to the counters that watch the framebuffer request path stopped that
+    churn -- and then took the framebuffer away from a fully occupied card, where both
+    borrowed counters had been read reporting `active 0x0` for seconds at a stretch.
+    A counter that cannot see a workload is not evidence of its absence.
 
     So the set is never filtered, and the veto never grants anything.  What was added
-    later is a floor on magnitude, which is a different thing and is measured rather
-    than guessed: a resident process at rest moves a borrowed counter by 7 to 54 events
-    a sample about once a second, the same counters reported 2395 to 170862 while that
-    framework was writing weights, and millions across a served request.  Which is also
-    why the floor defaults to zero -- one event refusing a card is the rule every watt
-    in this file was measured under.  The floor then has to be a threshold on the sample
-    in front of it: compared against a baseline that only an accepted reading moves, it
-    is a delay instead, 517 events a second reach 8192 in sixteen samples, and a card
-    with a serving framework resident was being taken away from it every forty seconds
-    for a clock change nobody had asked for.  What a refused sample used to be allowed
-    to save up is decided by shape now, since that is what distinguishes the two cases:
-    a counter that moves in every one of four consecutive samples is work at any size.
+    later is a floor on magnitude, which is a different thing and is bounded rather
+    than guessed: it sits above what a resting process's housekeeping moves a counter
+    by, and well below the smallest movement a served request produces, which is what
+    the two bounding tests below derive.  Which is also why the floor defaults to zero
+    -- one event refusing a card is the strict rule, and it costs nothing on a card
+    nobody holds.  The floor then has to be a threshold on the sample in front of it:
+    compared against a baseline that only an accepted reading moves, it is a delay
+    instead, since the housekeeping the floor refuses adds up to the floor itself in a
+    handful of samples, and a card with a serving framework resident was being taken
+    away from it for a clock change nobody had asked for.  What a refused sample used
+    to be allowed to save up is decided by shape now, since that is what distinguishes
+    the two cases: a counter that moves in every one of four consecutive samples is
+    work at any size.
     """
     assert "traffic_counters" not in MODULE, \
         "a wake subset is back, and it is the thing that wedged the card"
@@ -205,10 +206,10 @@ def test_the_counters_hold_a_veto_and_are_never_a_vote():
     assert "memcmp(c.mask" in proved and "HBM counter re-armed after FB stop" in proved
     assert "c.count" not in proved, \
         "the post-stop check reads a count that a stopped block cannot advance"
-    # And when one costs 35 ms instead of 1.8 ms, the log has to say which of the three
-    # parts of it did: the transition that preceded a client's MMU fault was recorded as
-    # one number, so whether the card was slow to stop, slow to lock, or slow to be given
-    # back again is still an argument rather than a reading.
+    # And when one costs far more than the microseconds the sequence is priced in, the log
+    # has to say which of the three parts of it did: the transition that preceded a client's
+    # MMU fault was recorded as one number, so whether the card was slow to stop, slow to
+    # lock, or slow to be given back again is still an argument rather than a reading.
     assert "at = ktime_get_ns();" in transition and \
         "hbm->stop_us" in transition and "hbm->clock_us" in transition and \
         "hbm->release_us" in transition, \
@@ -220,14 +221,14 @@ def test_the_counters_hold_a_veto_and_are_never_a_vote():
 
 
 def test_a_card_that_will_not_stay_down_stops_being_asked():
-    """660 switches in twenty minutes, and not one watt saved by any of them.
+    """A switch undone as fast as it is made saves nothing, however many of them the log
+    counts.
 
-    A resident process at rest moves a borrowed counter about once a second, so a card
-    held by a serving framework went down, came back up on that tick, and went down
-    again: every pair is 3.3 ms of register sequence, and the card spent the interval
-    between them at the busy clock anyway.  This was measured rather than imagined --
-    an operator-shaped force loop drove exactly that on a live card while a service was
-    running on it.
+    A resident process at rest moves a borrowed counter on every round of the keeper's
+    polling, so a card held by a serving framework goes down, comes back up on that tick,
+    and goes down again: every pair is a full register sequence spent to arrive back at the
+    busy clock it left, and the card is at that clock for the whole interval between them.
+    Counting those pairs is a statistic; the loop needs an answer.
 
     The counters still veto, the coverage gate still stands, and the lease still has to
     be current on the way in and on every sample while the card is down.  What the guard
@@ -247,18 +248,18 @@ def test_a_card_that_will_not_stay_down_stops_being_asked():
     assert "hbm->flaps = 0" in sample, \
         "one short stay now disqualifies the card forever instead of being forgotten"
     # The second question the guard asks, and what it is for. The comparison the first version made --
-    # a stay against the quiet period that earned it -- goes blind on the resident card that started
-    # wobbling at `wake_events=512`, whose stays cleared `idle_ms` by a hair; that card is answered by
-    # the floor, not by a pause. What the duty-cycle question covers is the shape `idle_ms` cannot
-    # describe: a card up more than it is down, which is a card the feature is not saving anything on.
+    # a stay against the quiet period that earned it -- goes blind on the resident card the floor is
+    # armed for: its stays clear `idle_ms` by a hair, and that card is answered by the floor, not by a
+    # pause. What the duty-cycle question covers is the shape `idle_ms` cannot describe: a card
+    # up more than it is down, which is a card the feature is not saving anything on.
     assert "stayed < worked" in sample and "hbm->idle_since - hbm->busy_since" in sample, \
         "a stay is back to meaning something only beside the quiet period that earned it, so a card " \
         "that spends more of its life at the busy clock than at the idle one is counted as normal"
     assert "hbm->busy_since = now" in sample, \
         "the interval up is never recorded, so the comparison next to it compares against zero"
     # And the exemption, which is what keeps this from punishing the thing the feature is
-    # for: a card woken by 2785189 events served a request, and delaying its next watt is
-    # the only effect a pause has.
+    # for: a card woken by a movement the size a served request makes has served a request,
+    # and delaying its next watt is the only effect a pause has.
     assert "woken_by_work" in sample and "CMP_HBM_FLAP_WORK_FACTOR" in MODULE, \
         "a stay ended by the keeper's own polling is now indistinguishable from one ended "\
         "by a served request, and pausing both is pausing the feature"
@@ -284,14 +285,12 @@ def test_a_card_that_will_not_stay_down_stops_being_asked():
 def test_declines_counts_sayings_and_errors_counts_attempts():
     """`declines` growing with the poll rate is a number nobody can read.
 
-    An eligible card with no keeper answers `-EAGAIN` on every poll, so counting
-    polls put 1222 declines on a card in the thirty seconds after it went quiet,
-    with nothing happening at all -- which is indistinguishable, at a glance at
-    the status file, from hardware that refused forty times a second. The two
-    fields answer different questions and are therefore counted differently:
-    `errors` stays per-attempt, because the card that wedged finished at
-    `errors 24814` and a number climbing there is the alarm whether the reason
-    ever changed or not.
+    An eligible card with no keeper answers `-EAGAIN` on every poll, so counting polls
+    tracks the poll loop rather than the card, and looks at a glance at the status file
+    like hardware that refused forty times a second.  The two fields answer different
+    questions and are therefore counted differently: `declines` is one per distinct
+    refusal, while `errors` stays per-attempt, because a card that is not confirming what
+    this module wrote is the alarm whether the reason for it ever changed or not.
     """
     reported = between("static void report_result", "static void govern")
     assert "bool newsaying" in reported, "the edge the refusal is counted on is gone"
@@ -304,19 +303,21 @@ def test_declines_counts_sayings_and_errors_counts_attempts():
         "declines is no longer guarded by the edge, or the guard reached errors"
     assert "newsaying" not in reported[declines:errors], \
         "errors became edge-triggered too, and a dead card would then count one attempt"
-    assert "1222" in DOC, "the doc no longer records why the two counters differ"
+    assert "one per *saying* rather than one per poll" in DOC, \
+        "the doc no longer says which of the two counters counts what, or why they differ"
+    assert "bounded rather than rate-limited" in DOC, \
+        "the doc no longer says why a per-attempt error count is safe to keep"
 
 
 def test_a_refusal_that_keeps_being_true_is_printed_once():
-    """The 30 s latch was real and did not hold, and the reason is two conditions that look
-    interchangeable and are not.
+    """A print latch that remembers the last poll's return value never closes, and the reason
+    is two conditions that look interchangeable and are not.
 
     A card with a resident client alternates a poll that had nothing to do, which returns
     0, with one the lease refuses.  A print latch comparing against the last poll's return
-    value therefore sees a changed error on every refusal and prints every one: measured on
-    hardware holding two tensor-parallel workers, one line every two to six seconds per
-    card, 71 lines in one boot, with the reason never once changing.  Counting
-    declines on that same edge is right; printing on it is not.
+    value therefore sees a changed error on every refusal and prints every one, for the
+    whole of a boot, with the reason never once changing.  Counting declines on that same
+    edge is right; printing on it is not.
     """
     reported = between("static void report_result", "static void govern")
     printed = reported[reported.index("} else if (unprinted ||"):reported.index("if (ret) {")]
@@ -524,22 +525,27 @@ def test_the_p8_answer_keeps_every_reason_and_the_one_thing_unproven():
     assert UPSTREAM in DOC
 
 
-def test_the_two_power_tables_are_labelled_by_card_and_not_by_clock():
-    """Both cards read 1728 MHz busy now, so a column that used to be described as "the
-    1458 MHz card" describes a reading somebody took, not a thing a card is.
+def test_the_delivered_saving_is_stated_once_and_with_the_way_to_measure_it():
+    """One effect figure and the columns that produce it, with no session's readings attached.
 
-    Labelling the columns by bus id keeps the numbers usable and stops the table from
-    being read as a clock comparison, which it never was.
+    The page used to carry every measurement session as its own table, so a reader could not tell
+    the feature's saving from an accident of one afternoon, and each later run made the page longer
+    without making the claim stronger.  What has to survive a reflow is the claim -- about a third
+    of an idle card's draw, per governed card -- the four columns that make it checkable, and the
+    two cross-checks that stop "the meter moved" from meaning "this feature saved that": a resident
+    governor has to look like no governor at all, and the policy has to land on the floor a forced
+    idle reaches.
     """
-    assert DOC.count("| `mode` | `0000:05:00.0` | `0000:06:00.0`") == 1
-    assert "1458 MHz busy then" in DOC
-    # Checked by paragraph rather than by line: prose here is hard-wrapped, and a check
-    # that reads one line at a time is a check that fails on a reflow.
-    for paragraph in DOC.split("\n\n"):
-        if "1458" in paragraph:
-            assert any(hint in paragraph for hint in ("then", "until", "were read",
-                                                      "quiet 75240")), \
-                "1458 is being asserted as a property of a card: %s" % paragraph[:160]
+    assert "About a third of what an idle card draws" in DOC
+    for column in ("| C | `rmmod cmp_hbm_pm`",
+                   "| A | `insmod`, keeper not running",
+                   "| D | `insmod`, keeper running",
+                   "| B | `insmod`, `<bdf> force` rewritten every second"):
+        assert column in DOC, "the doc claims a saving without saying how it is measured"
+    assert "one boot, from one sensor" in DOC, \
+        "the column rules are gone, and idle against idle across a reboot is not a comparison"
+    assert re.search(r"`A` equals `C`.*`D` equals `B`", DOC, re.DOTALL), \
+        "the cross-checks went, so the wattage is attributable to the meter rather than to this"
 
 
 LEASE_REASONS = ("idle lease absent: no keeper has answered for this card",
@@ -553,13 +559,13 @@ def test_nothing_reaches_the_stop_request_without_an_answer_from_userspace():
     """The permission to idle a card comes from outside the kernel, and every way of not
     getting one counts as the answer "somebody is using this".
 
-    The counters were measured on a card serving requests reporting `active 0x0` with
-    `quiet` at 8444 ms while `nvidia-smi` read 100% and 178.2 W, and again at 19536 ms
-    at 24% and 74.7 W.  There is no in-kernel replacement for the question either: the
-    ampere headers this driver ships define no engine-busy status at all, because on this
-    chip that answer lives inside GSP-RM.  So the gate below is not belt-and-braces over
-    the counters -- it is the only positive evidence the feature has, and the failure it
-    is written against is a card that needed a reboot.
+    The counters are not a second source for that answer: they report `active 0x0` with
+    `quiet` running for seconds on a card that is serving requests, at whatever
+    utilisation `nvidia-smi` reads on it.  There is no in-kernel replacement for the
+    question either: the ampere headers this driver ships define no engine-busy status at
+    all, because on this chip that answer lives inside GSP-RM.  So the gate below is not
+    belt-and-braces over the counters -- it is the only positive evidence the feature has,
+    and the failure it is written against is a card that needed a reboot.
     """
     lease = between("static int lease_allows", "static void cmp_hbm_backoff")
     for reason in LEASE_REASONS:
@@ -617,12 +623,12 @@ def test_a_card_at_the_idle_clock_is_asked_again_every_sample():
     """The permission to be idle has to be current, not historical.
 
     The lease used to be asked only on the way *into* idle, and never again.  A keeper that
-    died while a card was down therefore left that card down indefinitely: the bench recorded
-    `lease 10050 ms quiet stale` beside a card still sitting at the low clock and drawing
-    fourteen watts less, with nothing left to bring it up but the borrowed counters -- the
-    one piece of evidence this module does not trust, having measured them report `active 0x0`
-    for 8.4 s on a card serving requests at 178 W.  Being late to wake costs a watt; being
-    unable to wake costs the card, which is the accident this feature is named for.
+    died while a card was down therefore left that card down indefinitely: the lease line
+    goes on aging beside a card still sitting at the low clock, with nothing left to bring
+    it up but the borrowed counters -- the one piece of evidence this module does not
+    trust, having seen them report `active 0x0` for seconds on a card that was serving
+    requests.  Being late to wake costs a watt; being unable to wake costs the card, which
+    is the accident this feature is named for.
     """
     decision = between("static int sample_state", "static bool held_by_nvidia")
     while_idle = between("\tif (hbm->idle) {",
@@ -717,11 +723,11 @@ def test_the_keeper_refuses_rather_than_guessing():
         assert key in keeper, "unlocks.hbm_pm.keeper lost %s, which the keeper refuses to run without" % key
     # Relaxing the client list is allowed only as a package, and the package is what is asserted here
     # rather than the setting.  `clients_veto: "y"` used to be pinned, on the grounds that nothing could
-    # replace the client list as a refusal; what replaced it is three measurements -- utilisation read
-    # 87 to 96 % on every serving round and 0 % on every quiet one, the smallest movement any request
-    # ever made on the borrowed counters was 81981 events, and a card served at the idle memory clock
-    # from beginning to end came back HTTP 200 in 1.95 times the time with its ECC counts unmoved.
-    # Those hold the relaxation up, and each condition below is one of them falling over.
+    # replace the client list as a refusal; what replaced it is three conditions -- utilisation separates
+    # a serving round from a quiet one outright, the smallest movement a served request puts on a
+    # borrowed counter is orders of magnitude above any floor the keeper arms with, and a card served at
+    # the idle memory clock from beginning to end comes back correct, slower, and with its ECC counts
+    # unmoved.  Those hold the relaxation up, and each condition below is one of them falling over.
     clients_relaxed = str(keeper["clients_veto"]).strip().lower() in ("n", "no", "false", "0")
     if clients_relaxed:
         assert str(keeper.get("peer_veto", "y")).strip().lower() in ("y", "yes", "true", "1"), \
@@ -744,62 +750,49 @@ def test_the_keeper_refuses_rather_than_guessing():
     assert "unlocks.hbm_pm.keeper" in DOC, "the keeper's thresholds are not documented where its knobs are"
 
 
-def test_the_resident_watts_are_recorded_with_the_readings_that_produced_them():
+def test_the_loaded_card_is_claimed_and_not_derived():
     """The resident case spent most of this port's life as an arithmetic result.
 
     "About 14 W a card" was the empty-card saving re-used for a card with a container on it, and the
     first version of that number came from a policy whose idle decision rested on counters later
-    shown to say nothing at all on a card drawing 178 W.  What is in the doc now is a pair of readings
-    off the board's own sensor, taken seconds apart on one card, with the neighbour left alone to
-    show what drift looks like, plus the two shadow runs that say what the permission costs to
-    believe.  Those strings are the evidence, so they are pinned: a doc that quietly drops back to a
-    derived figure is a doc that has stopped describing this machine.
+    shown to say nothing at all on a loaded card.  So the doc keeps the two statements that settled
+    it and drops the readings that came with them: the saving is there with a serving engine resident
+    and at rest, and what a loaded card does give up is the memory it holds, which freezing every
+    process that owns it showed to be an allocation's cost rather than a polled workload.  What is
+    pinned below is that those claims, the two bounds on the counter floor, and the honest list of
+    what is still open are all still on the page; the numbers that once stood in for them were one
+    afternoon's, and a doc that carries them reads as a log rather than as a description.
     """
-    resident = between("### What the floor is once a job owns the memory",
-                       "### What a switch costs", DOC)
-    for reading in ("56.94, 57.44, 59.01 W", "41.02, 41.12, 41.31 W", "49.23, 49.32, 49.43 W",
-                    "15.9 to 17.7 W", "10836 ms", "10.8 s", "26 switches in 25 s"):
-        assert reading in resident, "the resident saving lost the reading it came from: %s" % reading
-    assert "51.8 W at the busy clock" not in resident, \
-        "the subtraction has come back to stand in for a measurement"
-    # The shadow runs, and the one thing they settled: which of the keeper's readings is load-bearing.
-    for evidence in ("0.08 s and 0.97 s", "46 rounds", "resident2,util0,power49W",
-                     "3.3 s later at `window=3`", "12.4 s later at `window=12`"):
-        assert evidence in resident, "the shadow run's evidence is missing: %s" % evidence
-    assert "the card being served read the same watts as" in resident, \
-        "power is being described as a discriminator again, and 46 rounds of it reading 56 to 57 W " \
-        "on a serving card is what says it is not"
-    # And the honest half: what this file still does not know, including the experiment that was
-    # supposed to settle the transition-under-traffic question and did not reach it.
-    unchecked = between("## What has not been checked yet",
-                        "**What none of this measured**", DOC)
-    for evidence in ("3.62 s", "cannot be reached", "1.95 times", "halt latch"):
-        assert evidence in unchecked, "the open question is no longer described honestly: %s" % evidence
-    # The pilot, on the box, with the policy doing the switching rather than a hand-written lease.
-    for reading in ("39 s (98 %)", "37.3 W", "35.9 W", "26 to 49 ms", "events 517"):
-        assert reading in resident, "the resident pilot lost the number it was scored on: %s" % reading
-    # The shipped configuration going through the installer's own path, and the two measurements that
-    # bound the floor from either side. Without the second pair the floor is a tuned number, and a
-    # tuned number in the counter veto is a veto somebody can walk through.
-    for reading in ("38.48 W", "37.34 W", "37.55 W", "54.14 W", "56.69 W",
-                    "counter floor in force 8192", "81981", "545 events",
-                    "8192 / 520 = 15.8 s", "0.053, 0.094 and 0.096 s"):
-        assert reading in resident, "the armed run lost the reading that justifies it: %s" % reading
-    # The module that carries the guard, installed, and what it was asked to do on hardware: refuse the
-    # ceiling, and fire when a stay was too short to have earned anything -- including the part of a
-    # guard that matters, which is that it then stops asking.
-    for reading in ("echo 2000000", "flaps 5", "events 22", "waiting out the pause after a stay too",
-                    "8 switches in the first twenty seconds", "44 seconds of 45", "41.85 W"):
-        assert reading in resident, "the installed module was let to claim the guard works without %s" % reading
-    assert "noise is the keeper" in resident, \
-        "the wobble is being described without its measured cause, which is the three NVML calls a " \
-        "round the keeper makes on the card it is asking whether the card is idle"
-    # What being wrong costs, from the section that priced it by pinning the clock and asking anyway.
-    for reading in ("6.238 s, 1.95 times", "3.199 s", "5/5 HTTP 200", "110.91 W"):
-        assert reading in resident, "the price of a mistaken switch lost its measurement: %s" % reading
-    assert "fb-stopped` is a flag set for microseconds" in resident, \
+    delivered = between("### What it delivers", "### What the counter floor", DOC)
+    assert "resident and at rest" in delivered, \
+        "the loaded card is back to being an inference from the empty one"
+    assert "freezing every process" in delivered and "no policy takes them back" in delivered, \
+        "the split between an allocation's watts and a workload's watts has gone"
+
+    # The floor's two bounds, either of which alone turns the veto into something else.
+    floor = between("### What the counter floor is bounded by",
+                    "### What a mistaken decision costs", DOC)
+    assert "three NVML calls a round" in floor, \
+        "the wobble is described without its cause: the keeper's own polling is the noise the floor " \
+        "exists to clear"
+    assert "one sample" in floor and "1<<20" in floor, \
+        "the floor has lost a bound, and a floor with one bound is a veto somebody can walk through"
+    assert "flaps" in floor, "a stay that saved nothing is no longer a visible failure"
+
+    # What being wrong costs, and which of the keeper's readings is load-bearing.
+    wrong = between("### What a mistaken decision costs", "### What is still assumed", DOC)
+    assert "twice as long" in wrong, "the price of a wrong idle decision is asserted without a price"
+    assert "Utilisation is the discriminator" in wrong, \
+        "power is being offered as the discriminator again, and it is the reading that cannot tell a " \
+        "serving card from a resting one"
+    assert "fb-stopped` is a flag set for microseconds" in wrong, \
         "the framebuffer is being described as held out of service again, which is what the first " \
         "version of this file said before hbm_transition() was read"
+
+    # And the honest half: what this file still does not know.
+    unchecked = DOC[DOC.index("## What has not been checked yet"):]
+    for honest in ("cannot be reached", "halt latch", "one engine and one request shape"):
+        assert honest in unchecked, "an open question has quietly closed: %s" % honest
 
 
 def test_the_keeper_refuses_to_poll_faster_than_the_box_survived():
@@ -865,11 +858,12 @@ def test_the_veto_is_what_refuses_a_resident_card_and_nothing_else_does():
 class TwoCards:
     """A stand-in for the NVML handle set: one card working, one at rest.
 
-    The readings are the measured ones. The busy card is a card serving -- 95 % utilisation in the
-    shadow run's serving rounds. The idle card is the resident card at rest, at 0 % and 56.9 to 59 W,
-    which is the same power range as the one reading this feature has of a card being harmed: a hung
-    worker whose neighbour was still reading its memory, 0 % utilisation at 61 to 67 W. That pair is
-    why the answer to "is this card idle" cannot be given by asking only this card.
+    The readings are the shape a real run puts on the two calls. The busy card is a card serving: a
+    saturated utilisation and a draw well above the power floor. The idle card is a resident card at
+    rest -- 0 % and a draw under that floor -- which is also how this feature has seen a card being
+    harmed: a worker that had hung while its neighbour streamed through its memory read 0 % and the
+    same band of watts. That pair is why the answer to "is this card idle" cannot be given by asking
+    only this card.
     """
 
     def __init__(self):
@@ -895,11 +889,11 @@ def test_a_card_is_not_lowered_while_a_neighbour_is_working():
     """The cross-card rule, executed.
 
     The floors cannot see the one case that has harmed a held card, because in that case the traffic
-    belongs to the other card: 0 % utilisation at 61 to 67 W for 98.6 s while its peer streamed through
-    its memory, and the borrowed counters stayed silent through it. Power cannot separate that from a
-    card at rest, and neither can utilisation, so the neighbour's answer is borrowed instead -- and a
-    rule that borrows it has to be run and not read, because the whole of it is which card gets to
-    decide about which.
+    belongs to the other card: a held card sits at 0 % utilisation and a resting card's draw for a long
+    stretch while its peer streams through its memory, and the borrowed counters stay silent through it.
+    Power cannot separate that from a card at rest, and neither can utilisation, so the neighbour's
+    answer is borrowed instead -- and a rule that borrows it has to be run and not read, because the
+    whole of it is which card gets to decide about which.
     """
     import importlib.util
 
@@ -944,9 +938,9 @@ def test_a_card_is_not_lowered_while_a_neighbour_is_working():
 def test_the_relaxed_rule_arrives_with_its_counter_floor_or_does_not_arrive():
     """The two halves of the resident policy are one setting, executed.
 
-    The floor is what separates the resident card that held the idle clock for 39 seconds of 40 from
-    the one that changed state 33 times in 45 seconds and saved a third of what it thought it was
-    saving, and the noise it has to clear is the keeper's own polling. An operator who relaxed the
+    The floor is what separates a resident card that holds the idle clock through a whole idle window
+    from one that changes state every other sample and keeps a fraction of the saving it appears to be
+    making, and the noise it has to clear is the keeper's own polling. An operator who relaxed the
     client list and left the governor alone gets the wobbling card and a documentation page full of
     watts nobody is collecting -- so the keeper sets the floor when it arms the rule, checks it took,
     and puts the strict rule back when it cannot.
@@ -979,10 +973,11 @@ def test_the_relaxed_rule_arrives_with_its_counter_floor_or_does_not_arrive():
             handle.write("65536\n")
         assert lease.ensure_wake_floor(path=path) == 65536
 
-    # The number itself is bounded by two measurements, one at each end, and not by preference: the
-    # keeper's noisiest round seen (545 events a sample) and the quietest request the hardware has
-    # ever produced (81981 events, an eight-token completion). A floor outside that window is wrong
-    # in one of two measurable ways -- too low and the card wobbles, too high and the veto goes blind.
+    # The number itself is bounded at both ends, and not by preference: it sits an order of magnitude
+    # above what the keeper's own polling moves a counter by in one sample and an order below the
+    # smallest movement a served request produces, and the operands in the two comparisons below are
+    # those two movements. A floor outside that window is wrong in one of two measurable ways -- too
+    # low and the card wobbles, too high and the veto goes blind.
     assert lease.RESIDENT_WAKE_EVENTS >= 545 * 10, \
         "the floor is within a factor of ten of the keeper's own polling, which is the wobble"
     assert lease.RESIDENT_WAKE_EVENTS <= 81981 // 8, \
@@ -1021,8 +1016,8 @@ def test_the_keeper_names_a_card_from_bytes_it_can_prove():
     read four bytes early, out of the tail of `pciSubSystemId`, and
     `decode("ascii", "replace")` turned those bytes into a string that looked like
     a bus id, so the keeper believed it. A safe failure that nobody can see is not
-    much better than an unsafe one, which is why this is tested against the bytes
-    the driver on the bench really returned rather than against the source text.
+    much better than an unsafe one, which is why this is tested against the bytes a
+    driver really returns rather than against the source text.
     """
     lease = repo.keeper()
 
@@ -1043,7 +1038,7 @@ def test_the_keeper_names_a_card_from_bytes_it_can_prove():
 
     def raw_of(legacy=b"0000:05:00.0", padded=b"00000000:05:00.0",
                domain=0, bus=5, device=0):
-        """nvmlPciInfo_t the way the bench filled it: two strings and five uints.
+        """nvmlPciInfo_t the way NVML fills it: two strings and five uints.
 
         Padded out to the size the keeper actually allocates, since
         `from_buffer_copy` refuses anything smaller than the struct -- and the
@@ -1059,7 +1054,7 @@ def test_the_keeper_names_a_card_from_bytes_it_can_prove():
                 + pad(padded.encode() if isinstance(padded, str) else padded, 32))
         return body + b"\x00" * (ctypes.sizeof(lease.NvmlPciInfo) - len(body))
 
-    # Verbatim from the bench: /tmp/nvml-pci-probe.sh on 610.57.04, one card.
+    # One card's bytes as a driver writes them, which is the layout the struct above claims.
     bench = raw_of()
     assert name_of(bench) == "0000:05:00.0", \
         "the kernel's spelling is the one the lease file takes"
@@ -1100,8 +1095,9 @@ def test_the_keeper_asks_nvml_the_questions_it_thinks_it_is_asking():
     else fixed.  The process lists were called as `(handle, infos, *count)` when
     the signature is `(device, *count, infos)`: NVML wrote a dozen entries' worth
     of bytes through whichever pointer it had been given, which is a segfault with
-    a delay, and it took the bench to say so, because the fake library in the unit
-    test below had the same wrong belief the code did and they were consistent.
+    a delay, and nothing but a real driver would have said so, because the fake
+    library in the unit test below had the same wrong belief the code did and they
+    were consistent.
     And the probe call it used before that answered a card with clients on it with
     NVML_ERROR_INSUFFICIENT_SIZE, not 0, which a caller that accepts only 0 reads
     as "the driver will not say" -- and a keeper that cannot ask whether anything
@@ -1276,15 +1272,14 @@ def test_a_stop_the_module_cannot_give_back_ends_the_governor_and_not_the_releas
     service, so the module stops governing a card rather than retrying everything it knows
     about it.  It does not stop asking for the one thing it took.
 
-    The first time this happened on the bench, the release was attempted every `poll_ms`
-    for five minutes against a card that could no longer answer -- `errors 24814` -- while
-    a 30 second rate limiter turned all of it into one log line, and the card came back
-    only after a reboot.  Holding the stop was also the port's own policy, on the reasoning
-    that an unknown PLL state is worse than no traffic; against the alternative that
-    reasoning is backwards, and the branch is gone with it.  The November run taught the
-    next half: a halt that keeps the stop asserted is a card whose GSP stops answering
-    forty-six seconds later and which needs a reset, so a halt now says the governor is
-    out, records the release as owed, and leaves the poll alive for that one action.
+    Retrying a release once per poll against a card that can no longer answer buys nothing but
+    a large `errors` count, and a rate limiter turns all of that into a single log line, so the
+    retries are a bounded ladder and the card is taken out of governance at the end of it.
+    Holding the stop was also the port's own policy, on the reasoning that an unknown PLL state
+    is worse than no traffic; against the alternative that reasoning is backwards, and the branch
+    is gone with it.  A halt that keeps the stop asserted is a card whose GSP stops answering
+    shortly afterwards and which needs a reset, so a halt now says the governor is out, records
+    the release as owed, and leaves the poll alive for that one action.
     """
     transition = between("static int hbm_transition", "static void reset_state")
     assert "resumed = fb_start(hbm, bar);" in transition
@@ -1313,24 +1308,24 @@ def test_a_stop_the_module_cannot_give_back_ends_the_governor_and_not_the_releas
     work = between("static void sample_work", "static void restore_locked")
     assert "if (READ_ONCE(worker->hbm.halted) && !READ_ONCE(worker->hbm.owes_release))" \
         in work and work.index("halted") < work.index("reschedule(worker"), \
-        "the poll still reschedules itself around a halted card that owes nothing: this is " \
-        "the 24814, or it no longer visits a card that owes something"
+        "the poll still reschedules itself around a halted card that owes nothing: that is a " \
+        "retry loop with no exit, or it no longer visits a card that owes something"
     assert "halted" in between("static void restore_locked", "static int pci_notify"), \
         "the unbind path still does MMIO to a card the module has given up on"
     govern = between("static void govern", "static unsigned int retry_release")
     assert "pci_emerg" in govern and "fb_req=%#x fb_ack=%#x" in govern, \
         "the one line that has to survive a ring buffer full of assertions lost the registers"
     assert "halt_logged" in govern, "the emergency line is not latched to fire once"
-    for phrase in ("24814", "halted"):
+    for phrase in ("halted", "six attempts"):
         assert phrase in DOC, "the doc no longer explains %s" % phrase
 
 
 def test_the_release_that_lost_a_card_is_asked_with_patience_and_with_a_deadline():
-    """The direction that cost the November card was the only direction in this module that
+    """The direction that has cost a card was the only direction in this module that
     waited for nothing: the request word was read once, immediately after the write that was
     supposed to clear it, and a bit still set there was an error and a halt -- on a handshake
-    the module's own comment says is shared with firmware, and on a card that had run the same
-    release thousands of times.
+    the module's own comment says is shared with firmware, and on a card for which that same
+    release had already run without incident.
 
     Executed shape rather than phrasing, because the whole fix is a loop that has to sit in one
     particular place, and a wait that exists somewhere in the file is the same bug.
@@ -1403,8 +1398,8 @@ def test_a_failing_transition_is_not_tried_again_on_the_next_tick():
     assert "in_atomic() || irqs_disabled()" in wait, \
         "the long hunt sleeps, so it has to know when it may not"
     assert "CMP_FB_WAIT_SLEEP_ROUNDS" in wait
-    # A switch is the thing a measurement is attributed to, and the run that had to be
-    # reconstructed from counters is the run that ended in a reboot.
+    # A switch is the thing a measurement is attributed to, and a switch that is not logged
+    # survives only as a counter delta: no time, no reason, nothing to attribute a watt to.
     assert "static bool log_transitions = true;" in MODULE
     assert "log_transitions" in DOC and "`log_transitions`" in DOC
     # A policy write has to go through even while the driver is unwinding a dead card.
@@ -1414,9 +1409,9 @@ def test_a_failing_transition_is_not_tried_again_on_the_next_tick():
 
 
 def test_the_status_file_reports_the_numbers_the_incident_was_missing():
-    """Every field below exists because it was not there at 11:16 and was needed to say
-    what had happened.  Dropping one is dropping the ability to answer the next question
-    without a second boot.
+    """Every field below exists because it was not there when a card had to be explained
+    afterwards, and was needed to say what had happened.  Dropping one is dropping the
+    ability to answer the next question without a second boot.
     """
     status = between("static ssize_t status_show", "static struct kobj_attribute status_attr")
     for field in ("deltas %s", "lease %s", "fb %#x/%#x", "halted", "quiet %llu ms",
@@ -1431,9 +1426,9 @@ def test_no_local_pointer_in_the_governor_is_read_before_anything_has_set_it():
     """The bug this check exists for: a rewrite of the status file dropped the one line
     that gave `s` its value, and every use of it was a READ_ONCE(), which takes an address
     through a volatile cast and so gives the compiler nothing to complain about.  The
-    module built clean under W=1, loaded, and the first read of that file printed an
-    address of the stack's choosing while holding the worker list lock, which is how a
-    box got its third reboot of the day.
+    module built clean under W=1, loaded, and the first read of that file dereferenced an
+    address of the stack's choosing while holding the worker list lock, which is a box that
+    reboots with nothing in the log to point at.
 
     So the file is checked for what the compiler cannot see: a local pointer that is
     declared and then used without ever being assigned, taken as the base of a member
@@ -1471,7 +1466,7 @@ def test_no_local_pointer_in_the_governor_is_read_before_anything_has_set_it():
 
 
 def test_a_failed_wake_cannot_become_a_stop_release_storm():
-    """The failure the bench never caught: a wake that failed after fb_stop().
+    """A wake that failed after fb_stop() is the failure only hardware shows.
 
     `hbm->idle` used to be set before the transition and cleared only on success, so
     a failed wake left a busy card labelled idle.  The next sample saw traffic,
@@ -1529,17 +1524,19 @@ def test_a_failed_wake_cannot_become_a_stop_release_storm():
 
 
 def test_the_window_the_card_is_held_in_is_a_budget_and_the_card_is_asked_first():
-    """833 ms inside a 1.8 ms sequence, and not one of the waits noticed it.
+    """A transition is priced in milliseconds and can be spent in seconds, and not one of
+    the waits notices it.
 
-    Every loop in the transition already had its own bound, which is precisely how the wake
-    that lost the card was able to take 833 ms: none of them was individually the thing that
-    was waiting.  Five hundred reads of the PLL status register -- a posted-write flush, with
-    no deadline and no result to check -- went from three microseconds apiece to eight
-    hundred, and the client spent four hundred and one milliseconds of clock phase plus four
-    hundred and thirty of release waiting for a framebuffer this module was still holding.  A
-    card that has stopped answering the aperture does not fail a read, it makes it slow, so
-    the questions have to be asked as questions: how long the card takes to answer, before
-    anything is taken, and how long this module is allowed to keep it taken.
+    Every loop in the transition already had its own bound, which is precisely how one hold
+    could outrun the whole sequence's budget without a single timeout firing: none of them
+    was individually the thing that was waiting.  The flush of a posted write is five
+    hundred reads of the PLL status register, with no deadline and no result to check, and
+    a card that has begun answering slowly rather than failing makes each of those reads
+    expensive instead of a few microseconds; the client then waits out the clock phase and
+    the release for a framebuffer this module was still holding.  A card that has stopped
+    answering the aperture does not fail a read, it makes it slow, so the questions have to
+    be asked as questions: how long the card takes to answer, before anything is taken, and
+    how long this module is allowed to keep it taken.
     """
     assert "#define CMP_HBM_FBAWAY_US\t\t10000" in MODULE and \
         "#define CMP_HBM_PROBE_US\t\t250" in MODULE and \
@@ -1618,7 +1615,7 @@ def test_the_window_the_card_is_held_in_is_a_budget_and_the_card_is_asked_first(
 
 
 def test_the_clock_can_be_changed_without_stopping_the_framebuffer():
-    """The stop is the window a client loses its memory to; a bench path skips it.
+    """The stop is the window a client loses its memory to; the live path skips it.
 
     The stop ACK means the controllers may be stopped, not that a client has
     stopped submitting, so a request that arrives after the ACK can be wedged even

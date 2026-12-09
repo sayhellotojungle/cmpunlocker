@@ -1,15 +1,15 @@
 """The link helper's register decode: is the link already at its target.
 
-Values are measured. A Gen2 x16 link carrying traffic on the bench reads LnkSta 0x1102
-at the GPU and 0x2102 at its upstream bridge. The helper previously required bit 15 of
-that register, on the assumption that it is Data Link Layer Active; it is Link
-Autonomous Bandwidth Status, it reads clear on a settled link, and the two ends of the
-link do not implement the same optional status bits. The predicate therefore never
-passed on this hardware: every card was retrained on every boot, none was reported as a
-success, and the card the driver had trained to Gen4 was retrained back to Gen2. The
-service that ran it has been removed, which test_the_helper_is_a_tool_and_not_a_boot_step
-asserts. The decode remains under test because it is what allows this helper to be run
-by hand without repeating that retrain.
+A Gen2 x16 link carrying traffic reads LnkSta 0x1102 at the GPU and 0x2102 at its
+upstream bridge: the speed and width agree at both ends and everything that differs is
+an optional status bit, which the two ends do not implement alike. The helper previously
+required bit 15 of that register, on the assumption that it is Data Link Layer Active;
+it is Link Autonomous Bandwidth Status, and it reads clear on a settled link. The
+predicate therefore never passed on a link that had settled: every card was retrained on
+every boot, none was reported as a success, and the card the driver had trained to Gen4
+was retrained back to Gen2. The service that ran it has been removed, which
+test_the_helper_is_a_tool_and_not_a_boot_step asserts. The decode remains under test
+because it is what allows this helper to be run by hand without repeating that retrain.
 """
 import re
 import subprocess
@@ -23,7 +23,7 @@ HAMMER = repo.ROOT / "tools" / "hammer.sh"
 # LnkSta, the minimum generations it must satisfy, the ones it must not, and what it
 # is.  Speed is bits 3:0, negotiated width bits 9:4, Link Training bit 11.
 CASES = [
-    ("1102", [2], [3], "Gen2 x16 carrying traffic, measured on the bench"),
+    ("1102", [2], [3], "Gen2 x16 carrying traffic"),
     ("1103", [2, 3], [4], "Gen3 x16, the speed a Gen3 bridge caps the card to"),
     ("1104", [2, 3, 4], [5], "Gen4 x16, what the driver's Gen4 sequence produced"),
     ("F103", [2, 3], [4], "Gen3 x16 with DL_Active and both event bits set: still up"),
@@ -90,11 +90,12 @@ def test_the_helper_is_a_tool_and_not_a_boot_step():
     """No boot-time unit ships, and an install that had one gets it disarmed.
 
     The driver is the only component that can bring a card up at boot: BAR0 is mapped
-    by the driver and this helper reaches only config space. The bench boot with the
-    unit disabled is the measurement that established this: cards 05 and 06 at
-    LnkSta=0x1102, card 09 at 0x1104, and no gen2.service entry in the journal. A unit
-    added back to the package would introduce a second writer that runs after the
-    driver, which is the condition that retrained the trained Gen4 link back to Gen2.
+    by the driver and this helper reaches only config space. A boot with the unit
+    disabled is what established that: each card came up at the speed its own driver had
+    trained it to, Gen2 or Gen4, and the journal held no gen2.service entry to explain
+    the difference. A unit added back to the package would introduce a second writer
+    that runs after the driver, which is the condition that retrained the trained Gen4
+    link back to Gen2.
     """
     assert not (repo.ROOT / "systemd" / "gen2.service").exists()
     assert not (repo.ROOT / "tools" / "service.sh").exists()

@@ -46,11 +46,11 @@ def bash():
     Asking for "bash" by name is not enough on Windows: the PATH can hold the WSL stub,
     which answers ``bash -c`` from the launcher without ever starting a Linux process and
     then fails with a Windows service error (0x8007072c) and a UTF-16 message the moment
-    it is handed a file -- so a suite that trusted PATH reported nine broken guards on a
-    machine that merely has no Linux userland.  Hence the probe below: a script written to
-    a temp dir and named as Windows names it, which only a real bash executes.  A suite
-    whose answer is None skips rather than asserts, because these tests are about the
-    script and not about the host that runs it.
+    it is handed a file -- so a suite that trusted PATH turns every bash-driven guard
+    into a failure on a machine that merely has no Linux userland.  Hence the probe
+    below: a script written to a temp dir and named as Windows names it, which only a
+    real bash executes.  A suite whose answer is None skips rather than asserts, because
+    these tests are about the script and not about the host that runs it.
     """
     global _BASH
     if _BASH is None:
@@ -130,8 +130,8 @@ def keeper():
     """tools/hbm-lease.py as a module.
 
     Importing it, rather than reading it as text, is what lets the bus-id decoding
-    be tested against the byte layout NVML actually returned on the bench: a struct
-    field that goes missing is a card named from somebody else's bytes, and no
+    be tested against the byte layout NVML's own struct declares: a struct field
+    that goes missing is a card named from somebody else's bytes, and no
     amount of matching strings in the source can see that happen.  Nothing here
     touches libnvidia-ml: the library is opened in Nvml.__init__, and the tests
     below only build NvmlPciInfo values and call methods that read them.

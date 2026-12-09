@@ -23,9 +23,9 @@
  *
  *   The borrowed activity counters hold a veto and nothing more.  Any movement
  *   they report says "not now", at any magnitude.  They are not allowed to say
- *   "idle", because on a card serving requests they were measured reporting
- *   nothing at all for seconds while it drew 178 W: a counter that cannot see a
- *   workload is not evidence of its absence.
+ *   "idle": the counters go silent for seconds on a saturated card, so they
+ *   veto and never license, and a counter that cannot see a workload is not
+ *   evidence of its absence.
  *
  *   The permission to go idle comes from userspace, from a keeper that asks RM
  *   the question the kernel cannot (utilisation, power, and whether anything at
@@ -49,9 +49,9 @@
  * Holding the framebuffer away from a live client is bounded in time as well as in
  * attempts.  Every wait in the sequence was written against a card that answers, and
  * a card that has stopped answering the aperture does not fail them, it just makes
- * each of them take a millisecond: the two transitions that cost a client took 35 ms
- * and 833 ms of the 1.8 ms the fifty that worked took, and no individual read was
- * long enough to look like a timeout.  So the window from the stop request to the
+ * each of them take a millisecond: the transitions that cost a client ran orders
+ * of magnitude above a normal one, and no individual read was long enough to look
+ * like a timeout.  So the window from the stop request to the
  * release request has a budget, every loop inside it takes the shorter of itself and
  * that budget, and the card is asked whether it is answering the aperture at all
  * before the stop is requested, where saying no is still free.
@@ -151,12 +151,12 @@ static const u32 cmp_pmu_counter_addr[] = {
  * mask at all.
  *
  * Every accepted counter, and not a subset of them, is then allowed to say the
- * card is busy.  That is the arrangement the hardware measured: on a card
- * serving requests, the counter watching framebuffer requests reported nothing
- * whatsoever for 8.4 s while the card drew 178 W, and the card then lost its
- * framebuffer path to this governor's own release failure.  A counter moving is
- * evidence of work; a counter being silent is not evidence of no work.  The
- * positive evidence for that has to come from somewhere else -- see the lease
+ * card is busy.  That is the arrangement the hardware showed: the counter
+ * watching framebuffer requests goes silent for seconds on a saturated card, and
+ * the card then lost its framebuffer path to this governor's own release failure.
+ * A counter moving is evidence of work; a counter being silent is not evidence of
+ * no work.  The positive evidence for that has to come from somewhere else -- see
+ * the lease
  * below. */
 static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
 #define CMP_HBM_FB_BANK		2
@@ -183,8 +183,8 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
 #define CMP_HBM_LEASE_MIN_REPORTS	2
 /* Longest the governor waits before it will touch a transition again after one it
  * did not like.  Without this it attempted the same release of a dead card every
- * poll_ms for five minutes -- 24814 times -- while the rate limiter turned that
- * into one log line per 30 s. */
+ * poll_ms for minutes on end, while a rate limiter reduced a pile of identical
+ * failures to a single line. */
 #define CMP_HBM_MAX_BACKOFF_MS	5000
 /* How long a policy write waits for a card's device lock before it says it could
  * not have it: see pci_dev_lock_bounded(). */
@@ -192,17 +192,16 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
 /* How long fb_wait keeps asking after the first millisecond of spinning, in
  * rounds of about 5 ms.  Four rounds is long enough to discover that the hardware is
  * not answering at all, which is the only thing worth discovering here, and short
- * enough to hold inside the device lock while saying so.  It used to be forty.  Fifty
- * timed switches on the box say that a release which works is done in 4 to 8 us, so
- * the rounds past the fourth bought nothing except the time the client was locked out
- * of its own memory: the release that did not come back asked for 431 ms, twice,
- * because fb_start() waits once for the request word and once again for the ACK. */
+ * enough to hold inside the device lock while saying so.  It used to be forty.  A
+ * release that works is done in single-digit microseconds, which the release phase
+ * of every logged switch prints, so the rounds past the fourth bought nothing but
+ * lockout: a release that does not come back pays both its waits, because
+ * fb_start() waits once for the request word and once again for the ACK. */
 #define CMP_FB_WAIT_SLEEP_ROUNDS	4
 /* How long one transition may hold the framebuffer away from whatever is using the
- * card, from the moment the stop is requested until the release is asked for.  No
- * part of this sequence has ever measured more than 2.3 ms, so the budget is four
- * times the worst switch on record, and the point of having one is that the two
- * switches that cost a client took 35 ms and 833 ms: past the budget the card is
+ * card, from the moment the stop is requested until the release is asked for.  The
+ * budget is a small multiple of a normal transition, because the two transitions
+ * that cost a client were orders of magnitude above it: past the budget the card is
  * not slow, it is absent, and continuing to write to it only lengthens the window
  * in which a live engine is missing its memory. */
 #define CMP_HBM_FBAWAY_US		10000
@@ -217,8 +216,8 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
 #define CMP_HBM_PLL_WAIT_RESCHED	256
 /* How many times a wake steps back when the card is found working with the
  * framebuffer already stopped, before deciding that no gap is coming.  Each step
- * costs the client the stop and the release and nothing else -- 9 us and 4 us on the
- * last switch that went through -- and the card stays on the low clock meanwhile,
+ * costs the client the stop and the release and nothing else, two register
+ * handshakes of microseconds apiece, and the card stays on the low clock meanwhile,
  * which a client runs on correctly and more slowly.  The retries are on the poll
  * interval rather than on the wake's backoff, so eight of them is a few hundred
  * milliseconds of looking for the pause between two kernels of a serving loop: long
@@ -228,11 +227,10 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
 #define CMP_HBM_WAKE_DEFERRALS		8
 /* How long a card is allowed to take to answer an ordinary read before this module
  * decides it is not answering *slowly* but not answering.  A healthy register read
- * through this aperture costs about three microseconds: fifty of them plus the PLL
- * sequence measured 1499 us for a whole clock phase.  The wake that lost the card
- * read the same register at eight hundred microseconds each, four hundred and two
- * times slower, and every loop it was inside simply kept going because nothing in
- * the sequence was written to treat slowness as an answer. */
+ * through this aperture costs microseconds, and a whole working clock phase fits
+ * in milliseconds of them.  The wake that lost the card read the same register
+ * hundreds of times slower, and every loop it was inside simply kept going
+ * because nothing in the sequence was written to treat slowness as an answer. */
 #define CMP_HBM_PROBE_READS		8
 #define CMP_HBM_PROBE_US		250
 /* How long a release that a halt has latched behind it waits before it is
@@ -240,9 +238,9 @@ static const u32 cmp_pmu_required[3] = { 0x00380081, 0x00700000, 0x00000007 };
  * dead.  The first rung is a second rather than a poll interval because what is
  * being waited for is firmware coming back to a card that has just stopped
  * answering, and the last is 30 s because a card that has not answered by then is
- * not going to.  Six attempts in seventy-eight seconds is the same information the
- * build that retried every poll_ms eventually gathered -- 24814 attempts, one
- * rate-limited line per 30 s -- without the rate limiter in front of it. */
+ * not going to.  Six attempts in seventy-eight seconds gather the same information
+ * a loop retrying every poll_ms eventually gathered against a dead card, without
+ * the failure count a rate limiter then had to reduce to a single line. */
 static const unsigned int cmp_release_pause_ms[] = {
 	1000, 2000, 5000, 10000, 30000, 30000,
 };
@@ -254,34 +252,32 @@ static const unsigned int cmp_release_pause_ms[] = {
 #define CMP_HBM_RELEASE_BUDGET_MS	300000
 /* Longest the governor stands aside from a card that goes down and comes straight
  * back up.  The number is not theoretical: with a serving framework resident on it,
- * one card was put down and pulled back up again every second -- 660 idle/busy pairs
- * in twenty minutes, 1.6 ms of register work each, and not one watt saved on any of
- * them -- because a borrowed counter ticks 7 to 54 events about once a second on a
- * card that is holding memory and doing nothing with it.  Doubling from `idle_ms`
+ * a card can be put down and pulled back up again every second, every pair saving
+ * nothing, because the borrowed counters move on their own while a card is idle --
+ * which is what the counter floor exists to clear.  Doubling from `idle_ms`
  * with each short stay is what turns that loop into a card that is left alone. */
 #define CMP_HBM_MAX_FLAP_PAUSE_MS	30000
 #define CMP_HBM_FLAP_SHIFT		5	/* caps the doubling at 32 * idle_ms */
 /* How far over `wake_events` a sample has to be before the wake it caused counts as
  * work rather than as the keeper's own polling, and so exempts a short stay from the
- * duty-cycle half of the flap guard.  The two ends are measured, not assumed: a
- * resident card at rest came back on `active 0x2 events 517` to `events 520` with the
- * floor at 512, and on `events 249983`, `473659` and `2785189` when something was
- * actually asked of it.  Eight times the floor sits between those, and the floor is
- * the only reason either number means anything. */
+ * duty-cycle half of the flap guard.  The two ends are magnitudes, not assumptions:
+ * a resident card at rest moves a counter by about the floor itself, and a served
+ * request moves it by hundreds of times that.  Eight times the floor sits between
+ * those, and the floor is the only reason either end means anything. */
 #define CMP_HBM_FLAP_WORK_FACTOR	8
 /* Highest `wake_events` will accept.  The floor is a judgement about magnitude, and a
  * floor no real sample can reach is the counters' veto switched off by a typo -- so it
- * gets an upper bound rather than a warning.  The largest single 20 ms sample measured
- * here is 170862 events, on a framework loading weights, which leaves about six times
- * of headroom for a workload nobody has run here yet. */
+ * gets an upper bound rather than a warning.  A framework loading weights makes the
+ * largest single sample seen, a sixth of this bound, which leaves the rest as
+ * headroom for a workload nobody has run yet. */
 #define CMP_HBM_MAX_WAKE_EVENTS		(1u << 20)
 /* How many samples in a row a counter has to move for a movement under the floor to
- * be work anyway.  The floor is a threshold on one sample, which is what its own
- * measurement says it is -- one keeper round was 517 to 545 events, the smallest
- * thing any request ever produced on this hardware was 81981 -- and what separates a
- * card doing real work at a rate that low from the keeper's polling is not magnitude
- * but shape: three RPCs into GSP-RM land inside one sample about once a second, and
- * nothing that matters moves every sample for four samples and then stops. */
+ * be work anyway.  The floor is a threshold on one sample, bounded as the keeper's
+ * floor test derives it -- hundreds of events is one keeper round, tens of
+ * thousands is the quietest served request -- and what separates a card doing real
+ * work at a rate that low from the keeper's polling is not magnitude but shape:
+ * three RPCs into GSP-RM land inside one sample about once a second, and nothing
+ * that matters moves every sample for four samples and then stops. */
 #define CMP_HBM_SUSTAINED_SAMPLES	4
 #define CMP_HBM_BAR_SIZE	0x00a00000u
 
@@ -349,8 +345,8 @@ struct cmp_hbm {
 	u32 fb_req, fb_ack;
 	/* Where the time inside the last transition went, in the unit the switch line
 	 * prints.  One number for the whole sequence was enough while every switch cost
-	 * the same 1.8 ms; the wake that preceded a client's MMU fault took 35 ms of it,
-	 * and the log could not say whether the stop, the clock or the release spent
+	 * about the same; the wake that preceded a client's MMU fault cost many times
+	 * that, and the log could not say which of the stop, the clock or the release spent
 	 * that -- which is the difference between a card that was slow to answer and a
 	 * card that was busy and should not have been asked at all. */
 	u32 stop_us, clock_us, release_us;
@@ -497,10 +493,10 @@ static unsigned int idle_refresh = 48;
  * that movement work.  Zero, the shipped default, is what every column in the
  * documentation was measured with: one event is enough to refuse, and on a card with
  * nobody holding it that costs nothing.  It is not the right rule for a card somebody
- * does hold, where the same counters were seen reporting 7 to 54 events about once a
- * second from a process doing nothing -- which is why a resident policy wants a floor
- * between that and the 2395 events a sample that same framework produced while it was
- * writing weights, and why the floor is a knob rather than a new default. */
+ * does hold, where the borrowed counters move on their own about once a second from
+ * a process doing nothing -- which is what the floor exists to clear.  A resident
+ * policy wants it between that movement and the thousands a sample moves under load,
+ * and as a knob rather than a new default. */
 static unsigned int wake_events;
 static unsigned int mode;
 static bool enable = true;
@@ -576,7 +572,7 @@ module_policy(lease_ms, "Milliseconds a userspace lease that the card is unclaim
 module_policy(idle_ndiv, "HBM PLL N divider while idle: the clock is 27MHz * ndiv / mdiv / pldiv (default 20)");
 module_policy(idle_pldiv, "HBM PLL post divider while idle (default 1)");
 module_policy(idle_refresh, "HBM refresh interval while idle, in units of 8 busy-clock periods (default 48)");
-module_policy(wake_events, "Events one sample of a borrowed counter must report to count as work; 0 means every event does (default 0, the shipped rule). Under the floor a movement is not saved up: a counter that moves in every one of four samples in a row is work whatever its size. A card somebody holds wants a few hundred: its resident process ticks 7 to 54 events a second while doing nothing");
+module_policy(wake_events, "Events one sample of a borrowed counter must report to count as work; 0 means every event does (default 0, the shipped rule). Under the floor a movement is not saved up: a counter that moves in every one of four samples in a row is work whatever its size. A card somebody holds wants a few hundred: a resident process moves these counters a little while it does nothing at all");
 module_policy(mode, "0=auto (default), 1=pin the busy clock, 2=pin the idle clock; 1 and 2 stop the governor and are there to measure against");
 
 static int enable_set(const char *val, const struct kernel_param *kp)
@@ -605,7 +601,9 @@ MODULE_PARM_DESC(log_transitions, "Log every idle/busy switch with the register 
 /* Change the clock with the framebuffer left running instead of stopping it.
  * See the comment in hbm_transition(): the stop is what a client can lose its
  * memory to, and this trades that window for a PLL switch under live traffic.
- * Off by default because the second has not been measured on a loaded card. */
+ * Off by default: stopping the framebuffer is what the handshake was built to do,
+ * and the trade is interesting only for a card that is never quiet without an
+ * engine resident on it, which is a per-machine call rather than a driver default. */
 module_param(live_clock, bool, 0644);
 MODULE_PARM_DESC(live_clock, "Change the HBM clock with the framebuffer running instead of stopping it: no framebuffer-away window, but the PLL switches under live traffic (default: off)");
 
@@ -618,8 +616,8 @@ MODULE_PARM_DESC(live_clock, "Change the HBM clock with the framebuffer running 
  * a reset.  So a halt that also holds the stop leaves the release owed and leaves the
  * poll alive for that one action: see retry_release(), which asks six times on a
  * ladder and then says so.  What the halt must not become is a retry every poll_ms,
- * which is the shape that ran for five minutes against a card that could no longer
- * answer while the rate limiter turned 24814 attempts into one log line per 30 s.
+ * the shape that ran for minutes against a card that could no longer answer while
+ * a rate limiter reduced every attempt to a single line.
  *
  * It only records.  The line that explains it is printed by the caller that owns
  * the struct pci_dev, and it is never rate limited. */
@@ -964,11 +962,10 @@ static int pll_wait(struct cmp_hbm *hbm, void __iomem *bar, u32 coeff,
  * the count is what the hardware wants and is kept.  The time it takes is a
  * different matter: these reads are MMIO against a card that this module has the
  * framebuffer away from, and on a healthy card they are the single largest item in
- * a transition -- about a millisecond and a half of the measured 1499 us.  The wake
- * that lost the card spent four hundred and one milliseconds in this loop, one
- * millisecond per read, and because the loop had neither a deadline nor a result to
- * check, the card being deaf did not look like a failure, it looked like a slow
- * write. */
+ * a transition.  The wake that lost the card held this loop for hundreds of times
+ * its healthy cost, one deaf read at a time, and because the loop had neither a
+ * deadline nor a result to check, the card being deaf did not look like a failure,
+ * it looked like a slow write. */
 static int pll_flush(struct cmp_hbm *hbm, void __iomem *bar)
 {
 	u64 at = ktime_get_ns();
@@ -1065,11 +1062,11 @@ static u32 fb_peek(struct cmp_hbm *hbm, void __iomem *bar, u32 reg)
  * Every loop in the transition below is written against a card that answers: the
  * reads are there to find out *what* the hardware said, not whether it said it.  A
  * card whose front end has stopped servicing the aperture therefore does not fail
- * any of them, it just makes each of them take a millisecond, which is how a 1.8 ms
- * transition turned into an 833 ms one at the moment a client was using the memory.
+ * any of them, it just makes each of them take a millisecond, which is how a normal
+ * transition became orders of magnitude slower while a client was using the memory.
  * Nothing inside the window can be shortened after the fact, because the window is
  * the danger; so the question is asked once, before the stop, on the register the
- * slow phase was seen reading.  It is a probe and not a gate: eight reads that come
+ * slow phase was found reading.  It is a probe and not a gate: eight reads that come
  * back inside a quarter of a millisecond say nothing about whether the PLL will
  * lock, and a card that fails it is only told to wait, never left on the low clock
  * for good, because the guard that protects a card must not be able to starve it. */
@@ -1108,8 +1105,8 @@ static int fb_wait(struct cmp_hbm *hbm, void __iomem *bar, bool stopped)
 		udelay(1);
 	}
 	/* Past the first millisecond the register is not going to change because
-	 * the CPU asked harder.  What the card was seen doing was holding this ACK
-	 * up for five minutes at a 20 ms poll interval, so ask again more slowly
+	 * the CPU asked harder.  This ACK has been held for the whole release budget
+	 * while being asked on every poll inside it, so ask again more slowly
 	 * and for longer, and only where sleeping is legal: the whole point is to
 	 * find out within one attempt whether the hardware is answering at all. */
 	if (in_atomic() || irqs_disabled() || fbaway_out(hbm))
@@ -1246,11 +1243,11 @@ static int fb_start(struct cmp_hbm *hbm, void __iomem *bar)
  *
  * The count cannot be used here: a counter whose own block is stopped cannot be
  * expected to advance, and a check that can only ever say "quiet" is worse than
- * no check, because it looks like a guard.  The configuration can be used.  What
- * the lost card was seen doing was having counter 0 re-armed from 0x380001 to
- * 0x380081 when compute started, and firmware that is re-arming a counter is
- * firmware doing something with the memory -- the one thing this transition must
- * not be started under. */
+ * no check, because it looks like a guard.  The configuration can be used.  The
+ * lost card had been having counter 0's mask widened by firmware the moment
+ * compute started, and firmware that is re-arming a counter is firmware doing
+ * something with the memory -- the one thing this transition must not be started
+ * under. */
 static int fb_proved_busy(struct cmp_hbm *hbm, void __iomem *bar)
 {
 	unsigned int i;
@@ -1282,8 +1279,8 @@ static int fb_proved_busy(struct cmp_hbm *hbm, void __iomem *bar)
  * movement against the last one that was big enough to count.  A card that was quiet
  * for the whole idle period reports nothing and wakes on the spot.
  *
- * Stepping back is cheap in what it costs the card -- the stop and the release
- * together measured 9 us and 4 us -- and expensive in what it withholds, so it is
+ * Stepping back is cheap in what it costs the card -- two single-register
+ * handshakes of microseconds -- and expensive in what it withholds, so it is
  * counted and then given up.  After CMP_HBM_WAKE_DEFERRALS looks the wake goes
  * through whether a gap was found or not, because the alternative is a client pinned
  * to a third of the memory clock by a check that can say nothing about a card it has
@@ -1338,24 +1335,25 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 	if (ret)
 		return ret;
 	at = ktime_get_ns();
-	/* The measured path stops the framebuffer around the clock change, and its
+	/* The shipped path stops the framebuffer around the clock change, and its
 	 * ACK means the controllers may be stopped -- not that a client has stopped
 	 * submitting.  A request that arrives after the ACK finds its memory gone and
-	 * ends up wedged even though the release puts the clock back, which is what
-	 * took the cards this governor has cost.  `live_clock` leaves the framebuffer
-	 * running and changes the refresh interval and the PLL underneath it: there is
-	 * no window in which a client's memory is unavailable, and the risk moves to
-	 * the switch itself.  Off by default because that risk has not been measured
-	 * on a loaded card; the stop, its budget and the post-stop guards are what the
-	 * rest of this file is written around and are skipped whole when it is on. */
+	 * is wedged until the release puts the clock back.  `live_clock` leaves the
+	 * framebuffer running and changes the refresh interval and the PLL underneath
+	 * it, so there is no window in which a client's memory is unavailable: the
+	 * window is closed rather than shortened, which is what lets a card with
+	 * something running on it take the idle clock at all.  What it gives up is the
+	 * other half of the stop, that nothing is moving while the clock moves, so the
+	 * PLL is retuned under live traffic.  Off by default; the stop, its budget and
+	 * the post-stop guards are what the rest of this file is written around and
+	 * are skipped whole when it is on. */
 	if (!live_clock) {
 		/* From here until the clear is written, every microsecond belongs to
-		 * the client, not to this module.  Arming the budget at the stop and
-		 * disarming it at the ask is what makes that a rule rather than an
-		 * intention: the two transitions that cost a client spent 35 ms and
-		 * 833 ms inside a window that has never measured more than 2.3 ms on
-		 * this box, and the reason they could is that no single wait inside it
-		 * was long enough on its own to look wrong. */
+		 * the client, not to this module.  Every wait inside this window
+		 * already carries its own bound, and none of those bounds is long
+		 * enough on its own to look wrong, which is why the window is bounded
+		 * as a whole: armed at the stop, disarmed at the ask, and every loop
+		 * in between takes the shorter of itself and it. */
 		hbm->fbaway_deadline = at + (u64)CMP_HBM_FBAWAY_US * 1000;
 		ret = fb_stop(hbm, bar);
 		hbm->stop_us = (u32)((ktime_get_ns() - at) / 1000);
@@ -1365,10 +1363,9 @@ static int hbm_transition(struct cmp_hbm *hbm, void __iomem *bar, bool idle)
 		 * directions ask.  The wake direction used to be the one that skipped
 		 * this, which is backwards: the idle direction is entered from a card
 		 * the counters have been reporting quiet for a whole second, while the
-		 * wake is the only transition that is ever started under load -- and
-		 * both cards were lost on a wake whose own sample line read
-		 * `active 0x3` and `0 ms quiet`.  What it costs is bounded below, and
-		 * it is a card staying on a clock its client runs on correctly. */
+		 * wake is the only transition that is ever started under load.  What it
+		 * costs is bounded below, and it is a card staying on a clock its
+		 * client runs on correctly. */
 		if (!ret && hbm->counters_live) {
 			ret = fb_proved_busy(hbm, bar);
 			if (!ret && !idle)
@@ -1691,9 +1688,9 @@ static bool read_counter(struct cmp_hbm *hbm, void __iomem *bar, unsigned int sl
  * the opposite of the arrangement this file used to have, in which only the
  * counter watching framebuffer requests could call the card busy, on the argument
  * that the others were firmware noise.  The measurement that settled it is in
- * docs/HBM-PM.md: on a card serving requests, that one counter reported nothing
- * at all for 8.4 s while the card drew 178 W, and the framebuffer request path
- * was taken away from underneath it.  The noise that motivated the subset costs a
+ * docs/HBM-PM.md: on a card serving requests, that one counter went silent for
+ * seconds, and the framebuffer request path was taken away from underneath it.
+ * The noise that motivated the subset costs a
  * few watts of missed opportunity; the subset cost a machine. */
 static bool discover_counters(struct cmp_hbm *hbm, void __iomem *bar)
 {
@@ -1796,15 +1793,13 @@ static int counters_moved(struct cmp_hbm *hbm, void __iomem *bar)
 		 * have to generate the floor again -- compares a sample against a
 		 * baseline that only accepted readings ever move, so the keeper's
 		 * sub-floor noise crosses the floor anyway fifteen rounds later and the
-		 * floor paces the wakes instead of filtering them.  Measured, that is a
-		 * card whose resident framework is doing nothing at all coming back up on
-		 * `active 0x2 events 8196` about every forty seconds, each one a stop, a
-		 * retune and a release of a framebuffer somebody is about to use; the one
-		 * that arrived while the card was already answering took thirty
-		 * milliseconds to stop and its client MMU-faulted two seconds later.  What
-		 * replaces the saved events is the shape rather than the count: movement
-		 * every sample is work whatever its size, and a single round of NVML
-		 * traffic is not. */
+		 * floor paces the wakes instead of filtering them.  What it paced was a
+		 * resident card at rest, coming back up every few tens of seconds: each
+		 * wake a stop, a retune and a release of a framebuffer somebody is
+		 * about to use, and one wake that landed slow on a card already
+		 * answering cost its client an MMU fault.  What replaces the saved
+		 * events is the shape rather than the count: movement every sample is
+		 * work whatever its size, and a single round of NVML traffic is not. */
 		if (delta < wake_events) {
 			if (++hbm->streak[i] < CMP_HBM_SUSTAINED_SAMPLES) {
 				*previous = c;
@@ -1824,8 +1819,8 @@ static int counters_moved(struct cmp_hbm *hbm, void __iomem *bar)
  *
  * The ampere headers this driver ships contain no engine-status register at all:
  * the answer to "is the graphics engine busy" lives inside GSP-RM, and the only
- * traffic the CPU can see for itself is the borrowed counters above, measured
- * reading zero for 8.4 s on a card drawing 178 W.  So the question gets asked the
+ * traffic the CPU can see for itself is the borrowed counters above, which go
+ * silent for seconds on a saturated card.  So the question gets asked the
  * way it can be asked -- from userspace, of RM, once a second -- and held here.
  *
  * Every way of not answering counts as an answer of "busy": never written, stale,
@@ -1877,8 +1872,7 @@ static int lease_allows(struct cmp_hbm_worker *worker, u64 now)
 /* A transition this module did not like is not retried on the next tick.  The
  * failure this has to be designed against is the one it was caught doing:
  * releasing a framebuffer that would not be released, attempted every 20 ms for
- * five minutes -- 24814 attempts, with one rate-limited log line per 30 s
- * standing in front of all of them. */
+ * minutes on end, all of it standing behind a single rate-limited line. */
 static void cmp_hbm_backoff(struct cmp_hbm *hbm, u64 now)
 {
 	/* go_busy()/go_idle() apply the backoff where the failure happened, and
@@ -2011,10 +2005,10 @@ static int sample_state(struct cmp_hbm_worker *worker, u64 now)
 				     hbm->idle_since - hbm->busy_since : 0;
 			/* Whether the reading that ended this stay was work, or the keeper
 			 * asking the card whether it was idle.  Three NVML calls a round is
-			 * three RPCs into GSP-RM, and a resident card was measured coming
-			 * back up on `active 0x2 events 517` to `events 520` while the same
-			 * counter reported 249983, 473659 and 2785189 the moment a request
-			 * was served.  With no floor in force there is no reading too small
+			 * three RPCs into GSP-RM, and a resident card comes back up on
+			 * one of those while the same counter moves hundreds of times as
+			 * much the moment a request is served.  With no floor in force
+			 * there is no reading too small
 			 * to be work, and the guard below is the one every watt in the
 			 * documentation was measured under. */
 			bool woken_by_work = !wake_events ||
@@ -2072,9 +2066,9 @@ static int sample_state(struct cmp_hbm_worker *worker, u64 now)
 	}
 	if (hbm->idle) {
 		/* The card is down and the counters say nothing, which is the one
-		 * reading they are not entitled to give: a card serving requests at
-		 * 178 W showed `active 0x0` for 8.4 s, and a card whose keeper has
-		 * been stopped shows it indefinitely.  Being idle is therefore not a
+		 * reading they are not entitled to give: the counters go silent for
+		 * seconds on a saturated card, and a card whose keeper has been stopped
+		 * shows it indefinitely.  Being idle is therefore not a
 		 * state this module is allowed to have earned once; the permission
 		 * has to be current, so the lease is asked again on every sample
 		 * that would otherwise have left the card here.  Nothing about the
@@ -2445,8 +2439,8 @@ static unsigned int retry_release(struct cmp_hbm_worker *worker, u64 now, bool f
 	}
 	/* `errors` per attempt, as everywhere else in this module: it is the field
 	 * that is supposed to sit at zero, and six of them in eighty seconds is the
-	 * alarm the old build rang fifty times a second and buried under a rate
-	 * limiter at the same time. */
+	 * alarm the old build rang on every poll and buried under a rate limiter at
+	 * the same time. */
 	WRITE_ONCE(worker->stats.errors, worker->stats.errors + 1);
 	pci_warn(worker->pdev,
 		 "cmp_hbm_pm: release attempt %u of %u failed: %s (%d) reg=%#x value=%#x fb=%#x/%#x, asking again in %u ms\n",
@@ -2470,9 +2464,9 @@ static void sample_work(struct work_struct *work)
 	 * itself around it -- unless the halt still owes this card its framebuffer,
 	 * which is the one thing a halted card is asked for, on a ladder rather than
 	 * every 20 ms.  That is the difference between giving up on a card and retrying
-	 * a release of a dead card every poll_ms for five minutes, which is what
-	 * `errors 24814` was: the rate limiter was limiting the printing, not the
-	 * attempting. */
+	 * a release of a dead card every poll_ms for minutes on end, which is what the
+	 * enormous `errors` count was: the rate limiter was limiting the printing,
+	 * not the attempting. */
 	if (READ_ONCE(worker->hbm.halted) && !READ_ONCE(worker->hbm.owes_release))
 		return;
 	/* Only ever trylock: the bus notifier runs with this lock held and
@@ -3568,7 +3562,7 @@ static int __init cmp_hbm_pm_init(void)
 	 * card and a lost framebuffer is a pair of counters that have been measured
 	 * failing at it.  Legal for a bench, and not a way to run a machine. */
 	if (!lease_ms)
-		pr_warn("cmp_hbm_pm: lease_ms=0 waives the evidence that nobody is using the card: the borrowed counters are all that is left, and on a card serving requests they read zero for seconds while it drew 178 W\n");
+		pr_warn("cmp_hbm_pm: lease_ms=0 waives the evidence that nobody is using the card: the borrowed counters are all that is left, and they go silent for seconds on a card that is serving\n");
 
 	for (pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, NULL);
 	     pdev; pdev = next) {

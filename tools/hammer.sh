@@ -12,9 +12,10 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # nv.c's init path for every card and writes BAR0 (CYA_0, LINK_CONFIG_0) before
 # changing LNKCTL2 at both ends of the link. BAR0 is mapped by the driver, so a
 # userspace helper cannot perform that step. The unit that used to arm this helper
-# ran after the driver; with that unit disabled, the 2026-11-18 bench boot produced
-# LnkSta=0x1102 on the two soft-unlocked cards and 0x1104 on the fused card, with no
-# userspace write to the link, which is the measurement that removed the unit.
+# ran after the driver, so its only effect on a healthy boot was to retrain a link the
+# driver had already trained; with that unit disabled the cards come up at the speed
+# the driver left them at, with no userspace write to the link, which is what removed
+# the unit.
 #
 # Usage, as root:
 #
@@ -137,14 +138,13 @@ is_pci_bridge() {
 # has settled, which is what makes "active at the target speed with a non-zero width
 # and not still training" a condition this helper can actually observe.
 #
-# These bits are not academic, and they were wrong here: the event bits were read as
-# 11/12 (so the acknowledge wrote two read-only bits), and DL_Active was read as bit
-# 15.  Measured on the bench, on a link carrying traffic, LnkSta is 0x1102 at the GPU
-# and the same at its upstream bridge -- Gen2, x16, slot clock configured, and no
-# bits 13, 14 or 15.  Requiring bit 15 therefore made link_is_up_at return false for
-# every card on this box, forever: each boot retrained all three, none was ever
-# reported as a success, and the card the driver had just brought up at Gen4 was
-# pulled back down to Gen2 in the same second it got there.
+# These bits are not academic, and an earlier version of this helper had them wrong:
+# the event bits were read as 11/12 (so the acknowledge wrote two read-only bits), and
+# DL_Active was read as bit 15.  A settled link carrying traffic reads its speed, its
+# width and the configured slot clock, with none of bits 13, 14 or 15 set, so requiring
+# bit 15 made link_is_up_at answer false for every card, forever: each boot retrained
+# all of them, none was ever reported as a success, and the card the driver had just
+# brought up at Gen4 was pulled back down to Gen2 in the same second it got there.
 readonly LINKSTA_SPEED_MASK="0x000f"
 readonly LINKSTA_WIDTH_MASK="0x03f0"
 readonly LINKSTA_EVENT_MASK="0x6000"

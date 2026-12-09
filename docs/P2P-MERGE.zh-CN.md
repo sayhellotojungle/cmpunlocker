@@ -49,12 +49,12 @@ P2P 是唯一还需要显式打开的部分，其余按卡的决定都是默认�
 | 80 GiB 布局 | 不能参与（见 [P2P.md](P2P.md) "BAR1 size and the 80 GiB layout"） | 唯一可选路线 |
 | registry | `RMForceStaticBar1=1;RMPcieP2PType=1` | 只用自有键 `CMPEnableP2PMailbox=1`；`RMPcieP2PType` 保持默认 MAILBOX，static BAR1 保持 AUTO |
 | 卡侧前提 | resizable-BAR 能力表 | PRI 译码陷阱 31 的权限掩码 `0x0012277c` 能开成全 1 |
-| 实测状态 | 已实测：2/2 有向配对，每端 16 MiB，两端回读校验，无 Xid | 已实测：80 GiB 布局的两张卡，2/2 有向配对 20 项内容校验全过（65535 B 到 32 MiB），Gen4 x16 计时拷贝 64 MiB 到 4 GiB 逐字节校验通过，单向约 20~25 GB/s，事后无 Xid。fork 的 6.65 GB/s 是 Gen2 链路下的数字 |
+| 速率 | 受链路限制 | 受链路限制：Gen4 x16 每向约 25 GB/s 即链路带宽（fork 的 6.65 GB/s 是 Gen2 链路下的数字） |
 | 不支持时 | BAR1 抬不到需要尺寸就不工作，BAR 停在出厂值 | 由 `hooks/p2p_caps_mailbox.c` 守卫：掩码不是全 1 就保留 GSP 原判定，报 not supported |
 
 `ForceP2P` 两条路都不设。RM 自己的该覆盖会把能力判定直接短路成 OK，正好绕掉 mailbox
-唯一那道知道卡不行的守卫；fork 那份带 `ForceP2P=0x11` 的配置在 g250 上的实测结果是
-32 MiB 的 `cuMemcpyPeer` 返回成功而 33554432 字节里错 33423360（只有头 128 KiB 对）。
+唯一那道知道卡不行的守卫；fork 那份带 `ForceP2P=0x11` 的配置在 g250 上的结果是 32 MiB
+的 `cuMemcpyPeer` 返回成功而除头 128 KiB 外全错。
 
 ## 实现范围
 
@@ -125,21 +125,20 @@ python3 tools/p2p-content-check.py 0 1
   `patch(1)` 要求两侧各三行连续上下文，无法表达位置固定而邻行可变的插入点，因此这三处
   改为锚点植入。若某个发布版本移走其中一处，构建失败并指明钩子名称，而不是由版本清单
   预先排除。
-- 真机验证（2026-11-18，冷启动后，服务负载在运行）：两张 64 GiB 布局的卡通过全部有向
-  配对，结果为 `2/2 directed pairs passed`，每端 16 MiB，两端回读校验，之后无 Xid。
-  使用 80 GiB 布局的卡不参与 BAR1 P2P：BAR1 可取尺寸由卡的 resizable-BAR 能力表决定，
-  本代卡最大项为 64 GiB（硬件破解卡与软解卡相同），而 80 GiB 布局需要 79.6 GiB 连续
-  BAR1。主机侧不是限制条件，每张卡上方按对齐要求预留 128 GiB。要 128 GiB BAR1 需升级
-  A100 的卡 BIOS。实测数据见 [P2P.md](P2P.md) 的 "BAR1 size and the 80 GiB layout" 一节。
-- `--p2p=mailbox` 已在本机实测（2026-11-21，冷启动后，05/06 两张 80 GiB 布局的卡）：
-  `dmesg | grep CMP-P2P` 两张卡都报 `trap31 armed on NV_P2P (PLM 0xffffffff)`，SEC2 的
-  第 13 行 `PLM[12] TRAP31_PLM(0x12277c) reg=0xffffffff` 确实落地；
-  `tools/p2p-content-check.py` 2/2 有向配对、20 项内容校验全过（65535 B 到 32 MiB），
-  事后无 Xid。`--bw` 计时在 Gen4 x16 下每向约 20~25 GB/s（64 MiB 到 4 GiB，逐字节校验
-  通过），即链路带宽；fork 的 6.65 GB/s 是 Gen2 链路下的数字。这两张卡上 `0x0012277c`
-  回读是全 1，从这一行分不出是出厂就开着还是被第 13 行开出来的，所以 `0021` 留着——它挡
-  的是 g250 那类只到 `0xFFFFFF8F` 的卡，那种卡上守卫会拒绝报支持。验证时看
-  `dmesg | grep CMP-P2P` 与 `tools/p2p-content-check.py` 的字节，不要看返回码，也不要看
+- 真机验证：BAR1 路线在 64 GiB 布局的卡上通过全部有向配对与两端回读校验
+  （`tools/test-p2p.py`）。使用 80 GiB 布局的卡不参与 BAR1 P2P：BAR1 可取尺寸由卡的
+  resizable-BAR 能力表决定，本代卡最大项为 64 GiB（硬件破解卡与软解卡相同），而
+  80 GiB 布局需要 79.6 GiB 连续
+  BAR1。主机侧不是限制条件：桥窗口按所载 BAR 向上取 2 的幂对齐预留，每张卡上方
+  128 GiB，容得下这 79.6 GiB。要 128 GiB BAR1 需升级 A100 的卡 BIOS；能力表与所选
+  尺寸寄存器都写不进新值，机制见 [P2P.md](P2P.md) 的 "BAR1 size and the 80 GiB layout" 一节。
+- `--p2p=mailbox` 的真机验证在 80 GiB 布局的卡上完成：全部有向配对的内容校验通过
+  （65535 B 到 32 MiB，`tools/p2p-content-check.py`）；`--bw` 计时逐字节校验后为每向
+  约 20~25 GB/s，即 Gen4 x16 的链路带宽——fork 的 6.65 GB/s 是 Gen2 链路下的数字，
+  两条路线的差别在哪些卡能用，不在字节快慢。`0x0012277c` 回读全 1 本身分不出是出厂
+  就开着还是被 `0021` 的第 13 行开出来的，所以 `0021` 留着——它挡的是 g250 那类只到
+  `0xFFFFFF8F` 的卡，那种卡上守卫会拒绝报支持。验证时看 `dmesg | grep CMP-P2P` 与
+  `tools/p2p-content-check.py` 的字节，不要看返回码，也不要看
   `nvidia-smi topo -p2p`——caps 是覆盖出来的。
 - 使用重建的补丁上下文验证了 P2P 补丁组合可以在不引入已禁用调试补丁的情况下应用。
 - 将迁入的能力覆盖 C 代码块独立编译执行，验证两个 CMP ID 生效、其他 ID 的状态保持不变。
