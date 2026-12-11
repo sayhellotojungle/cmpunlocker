@@ -294,8 +294,8 @@ def test_declines_counts_sayings_and_errors_counts_attempts():
     """
     reported = between("static void report_result", "static void govern")
     assert "bool newsaying" in reported, "the edge the refusal is counted on is gone"
-    assert "} else if (unprinted ||" in reported, \
-        "the log line is deciding its own rate from the last poll's return value"
+    assert "reason_printed(worker, why)" in reported, \
+        "the log line is deciding whether to speak from the last poll's return value"
     edge = reported.index("if (newsaying)")
     declines = reported.index("stats.declines")
     errors = reported.index("stats.errors")
@@ -310,23 +310,30 @@ def test_declines_counts_sayings_and_errors_counts_attempts():
 
 
 def test_a_refusal_that_keeps_being_true_is_printed_once():
-    """A print latch that remembers the last poll's return value never closes, and the reason
-    is two conditions that look interchangeable and are not.
+    """A card that alternates two reasons must not spend the machine's log on them.
 
     A card with a resident client alternates a poll that had nothing to do, which returns
-    0, with one the lease refuses.  A print latch comparing against the last poll's return
-    value therefore sees a changed error on every refusal and prints every one, for the
-    whole of a boot, with the reason never once changing.  Counting declines on that same
-    edge is right; printing on it is not.
+    0, with one the lease refuses, so a print decision taken from the last poll's return
+    value sees a changed error on every refusal and prints every one, for the whole of a
+    boot, with the reason never once changing.  A timer does not fix that either: it bounds
+    the rate, and the rate was never the problem.  What the log is for is saying something
+    that has not been said, and the repetition lives in `declines` and in the reason on the
+    card's status line, which a reader can see at any instant.  So the decision is taken
+    from the set of reasons this card has already had printed -- bounded, so that a card
+    cannot fill the set with new sentences either.
     """
     reported = between("static void report_result", "static void govern")
-    printed = reported[reported.index("} else if (unprinted ||"):reported.index("if (ret) {")]
-    assert "worker->logged_error = ret" in printed and \
-           "worker->logged_reason = hbm->reason" in printed, \
-        "the print latch remembers something other than what it printed"
-    assert "last_error" not in printed and "last_reason" not in printed, \
-        "the print latch is back to reading the previous poll, which is what made every "\
-        "refusal on a serving card look like the first one"
+    assert "reason_printed(worker, why)" in reported, \
+        "the print decision is no longer taken from what this card has already said"
+    assert "remember_reason_printed(worker, why)" in reported, \
+        "a reason is printed again because nothing remembers that it was printed"
+    assert reported.index("remember_reason_printed(worker, why)") > \
+        reported.index("pci_warn("), \
+        "the reason is remembered before the line that says it has been written"
+    assert "30000000000" not in MODULE and "last_warn" not in MODULE, \
+        "a timed reprint is back, and a timer is what spends a shared buffer on one sentence"
+    assert "CMP_HBM_PRINTED_REASONS" in MODULE, \
+        "the set of reasons already said is no longer bounded"
     assert reported.index("worker->last_error = ret") > reported.index("if (ret) {"), \
         "the decline edge is now being updated before the counter that uses it"
 
@@ -1398,9 +1405,14 @@ def test_a_failing_transition_is_not_tried_again_on_the_next_tick():
     assert "in_atomic() || irqs_disabled()" in wait, \
         "the long hunt sleeps, so it has to know when it may not"
     assert "CMP_FB_WAIT_SLEEP_ROUNDS" in wait
-    # A switch is the thing a measurement is attributed to, and a switch that is not logged
-    # survives only as a counter delta: no time, no reason, nothing to attribute a watt to.
-    assert "static bool log_transitions = true;" in MODULE
+    # The kernel log is a buffer this machine shares with every other module, so the
+    # routine switch is counted rather than printed; what still prints is the one that is
+    # not routine, and a session that has to attribute a watt to a switch turns the knob.
+    assert "static bool log_transitions;" in MODULE, \
+        "the per-switch record is on by default again, and a card that switches twice a " \
+        "minute spends the machine's log on its own state changes"
+    assert "log_transitions || elapsed / 1000 > CMP_HBM_SLOW_SWITCH_US" in MODULE, \
+        "the one switch worth printing no longer prints while the knob is off"
     assert "log_transitions" in DOC and "`log_transitions`" in DOC
     # A policy write has to go through even while the driver is unwinding a dead card.
     resync = between("static void cmp_hbm_resync", "static bool supported")

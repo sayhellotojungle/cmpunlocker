@@ -402,6 +402,29 @@ struct cmp_hbm_stats {
 	u32 fb_req, fb_ack;
 };
 
+/* What this module is allowed to say into the kernel log.
+ *
+ * The ring buffer is small and it is shared: every other module's boot messages and
+ * every line a later debugging session needs live in the same buffer, and a governor
+ * that prints each of its routine state changes fills it within hours -- which is how
+ * a card's own history ends up pushing the boot context out of reach of anybody who
+ * needs it.  So the state that is routine belongs in the status file, where it is
+ * cumulative and current at every instant, and the log keeps the things that are not:
+ * what was opened at load, what each borrowed counter watches, a switch that took far
+ * longer than a normal one, and a refusal that has not been said before.
+ *
+ * `CMP_HBM_PRINTED_REASONS` bounds how many distinct refusal reasons a card may have
+ * printed.  The bound is not on how often it may refuse -- `declines` counts that, and
+ * the reason is on the card's status line -- but on how much of the machine's log a
+ * card that alternates between two reasons may spend on them. */
+#define CMP_HBM_PRINTED_REASONS	8
+
+/* A switch slower than this is printed even with `log_transitions` off.  A normal
+ * transition is a couple of milliseconds and the ones that cost a client were two
+ * orders of magnitude above it, so this sits an order above normal and far below the
+ * shape that is worth an operator's attention. */
+#define CMP_HBM_SLOW_SWITCH_US	20000
+
 struct cmp_hbm_worker {
 	struct pci_dev *pdev;
 	void __iomem *bar;
@@ -433,11 +456,11 @@ struct cmp_hbm_worker {
 	char lease_note[48];
 	const char *last_reason;
 	int last_error, last_access;
-	/* The same two things, but as they were when a line was last *printed*, which
-	 * is not the same question: see report_result(). */
-	const char *logged_reason;
-	int logged_error;
-	u64 last_warn;
+	/* The refusal reasons this card has already had printed, and where the next
+	 * one goes: see report_result().  A reason in here is not printed again,
+	 * however often the card goes on answering it. */
+	const char *printed_reason[CMP_HBM_PRINTED_REASONS];
+	unsigned int printed_count, printed_next;
 };
 
 /* The list only changes at init and exit, which is what lets the status file
@@ -500,9 +523,15 @@ static unsigned int idle_refresh = 48;
 static unsigned int wake_events;
 static unsigned int mode;
 static bool enable = true;
-/* On by default, because with it off the record of the accident that cost a
- * reboot had no switches, no timings and no register values in it. */
-static bool log_transitions = true;
+/* Off by default.  The ring buffer is shared with every other module on the machine
+ * and it is small, so a card that switches twice a minute for a day spends it on its
+ * own state changes and pushes the boot context -- what was opened, what each borrowed
+ * counter watches -- out of reach of the next debugging session.  The record of what
+ * happened stays in the status file, which counts switches, declines and errors and is
+ * current at every instant.  This knob is for a session that has to correlate a
+ * wattmeter column with a line; a switch far slower than a normal one prints either
+ * way, because that is the case the log exists for. */
+static bool log_transitions;
 /* Off by default: the measured transition stops the framebuffer and this one
  * does not.  See the comment in hbm_transition() for what that trades. */
 static bool live_clock;
@@ -596,7 +625,7 @@ module_param_cb(enable, &enable_ops, &enable, 0644);
 MODULE_PARM_DESC(enable, "Govern the cards at all (default: on; off leaves every card at its busy clock)");
 
 module_param(log_transitions, bool, 0644);
-MODULE_PARM_DESC(log_transitions, "Log every idle/busy switch with the register values around it (default: on)");
+MODULE_PARM_DESC(log_transitions, "Print every idle/busy switch with the register values around it (default: off; the status file counts them, and a switch far slower than a normal one prints either way)");
 
 /* Change the clock with the framebuffer left running instead of stopping it.
  * See the comment in hbm_transition(): the stop is what a client can lose its
@@ -2178,41 +2207,58 @@ static const char *mode_name(void)
 /* -EAGAIN is the normal answer early in boot and while a card is asleep, and it
  * is also the answer a card gives when the driver never opened the two masks this
  * needs, so the difference between "not yet" and "never" has to be readable in
- * the log without dyndbg: at most one line per reason, then one per 30 s.
+ * the log without dyndbg.  It is readable once: a reason that has been printed is
+ * not printed again, however often the card goes on answering it, because the
+ * repetition is what `declines` counts and the live reason sits on the card's status
+ * line at every instant.  Printing on a timer instead is what spends a shared buffer
+ * on one unchanging sentence.
  *
- * The reason a line has to be remembered as *printed*, separately from the reason
+ * The reasons a line has to be remembered are the reasons *said*, not the reason
  * the last poll ended with: a card whose client is resident alternates a poll that
  * had nothing to do, which returns 0, with one the lease refuses, and comparing the
- * two makes every refusal a new saying.  That is not a hypothetical shape -- on a
- * card holding two tensor-parallel workers it printed one line every two to six
- * seconds, 71 of them in one boot, with the reason never once changing.
- * The decline counter does want the previous return value, because a refusal that
- * follows the card being seen working is a decision the governor really did have to
- * take again, so the two pairs of fields stay separate. */
-static void report_result(struct cmp_hbm_worker *worker, int ret, u64 now)
+ * two makes every refusal a new saying.  The decline counter does want the previous
+ * return value, because a refusal that follows the card being seen working is a
+ * decision the governor really did have to take again, so the two stay separate. */
+static bool reason_printed(struct cmp_hbm_worker *worker, const char *why)
+{
+	unsigned int i;
+
+	for (i = 0; i < worker->printed_count; i++)
+		if (worker->printed_reason[i] == why)
+			return true;
+	return false;
+}
+
+static void remember_reason_printed(struct cmp_hbm_worker *worker, const char *why)
+{
+	worker->printed_reason[worker->printed_next] = why;
+	worker->printed_next = (worker->printed_next + 1) % CMP_HBM_PRINTED_REASONS;
+	if (worker->printed_count < CMP_HBM_PRINTED_REASONS)
+		worker->printed_count++;
+}
+
+static void report_result(struct cmp_hbm_worker *worker, int ret)
 {
 	struct cmp_hbm *hbm = &worker->hbm;
 	bool newsaying = ret != worker->last_error || hbm->reason != worker->last_reason;
-	bool unprinted = ret != worker->logged_error || hbm->reason != worker->logged_reason;
+	const char *why = hbm->reason ? hbm->reason : "hardware unavailable";
 
 	if (!ret) {
 		if (worker->last_error)
 			pci_dbg(worker->pdev, "cmp_hbm_pm: activity sampling active, counters=%#x\n",
 				hbm->counters);
-	} else if (unprinted || now - worker->last_warn >= 30000000000ull) {
+	} else if (reason_printed(worker, why)) {
+		if (ret == -EAGAIN)
+			pci_dbg(worker->pdev, "cmp_hbm_pm: %s (%d) reg=%#x value=%#x\n",
+				why, ret, hbm->reg, hbm->value);
+	} else {
 		pci_warn(worker->pdev,
 			 "cmp_hbm_pm: %s (%d) reg=%#x value=%#x busy_coeff=%#x coverage=%#x/%#x/%#x idle=%u fb_stopped=%u\n",
-			 hbm->reason ? hbm->reason : "hardware unavailable", ret,
+			 why, ret,
 			 hbm->reg, hbm->value, hbm->busy_coeff,
 			 hbm->coverage[0], hbm->coverage[1], hbm->coverage[2],
 			 hbm->idle, hbm->fb_stopped);
-		worker->last_warn = now;
-		worker->logged_error = ret;
-		worker->logged_reason = hbm->reason;
-	} else if (ret == -EAGAIN) {
-		pci_dbg(worker->pdev, "cmp_hbm_pm: %s (%d) reg=%#x value=%#x\n",
-			hbm->reason ? hbm->reason : "hardware unavailable", ret,
-			hbm->reg, hbm->value);
+		remember_reason_printed(worker, why);
 	}
 	if (ret) {
 		/* A card that says "not yet", or "not on a driver that never opened
@@ -2311,7 +2357,10 @@ static void govern(struct cmp_hbm_worker *worker)
 	}
 	if (idle != hbm->idle) {
 		WRITE_ONCE(worker->stats.transitions, worker->stats.transitions + 1);
-		if (log_transitions)
+		/* A routine switch stays out of a buffer this module shares with
+		 * everything else on the machine; the one that is not routine is the
+		 * slow one, and that prints whatever the knob says. */
+		if (log_transitions || elapsed / 1000 > CMP_HBM_SLOW_SWITCH_US)
 			pci_info(worker->pdev,
 				 /* `idle` is the state before the sample and `hbm->idle` the one
 				  * after it, so the two words read left to right as the
@@ -2345,7 +2394,7 @@ static void govern(struct cmp_hbm_worker *worker)
 				 (unsigned long long)hbm->release_us);
 	}
 	snapshot_stats(worker);
-	report_result(worker, ret, start);
+	report_result(worker, ret);
 }
 
 /* The one thing a halted card is still asked for: giving the framebuffer back.

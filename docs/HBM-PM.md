@@ -181,7 +181,7 @@ twelfth decides which cards the module takes at all and is read at load.
 | `idle_refresh` | `48` | Refresh interval while idle, in units of eight busy-clock periods. Too small and the memory draws refresh current for nothing; 0 is refused. |
 | `live_clock` | `N` | Change the memory clock with the framebuffer left running instead of NVIDIA's stop/retune/release sequence. The stop's ACK reports that the controllers may be stopped, which says nothing about the client: a request that arrives between that ACK and the release has no memory to read until the clock comes back. Changing the clock around a running framebuffer closes that window rather than shortening it, so a card can take the idle clock while an engine is loaded on it, which is the only case where the idle clock is worth having. What it pays is the guarantee the stop exists to give: with the framebuffer running, the PLL is retuned with traffic live. The `transition=` field of the registration line says which of the two a loaded module will do, and `/etc/modprobe.d` is where the choice is kept across a reboot. |
 | `wake_events` | `0` | Events one sample of a borrowed counter has to report before the governor calls that movement work. `0`, the loaded default, is the strict rule: one event refuses the card, which costs nothing on a card nobody holds. The keeper raises it to `resident_wake_events` when it arms the resident rule, and refuses to arm that rule if the governor will not take the floor. The floor is a threshold on one sample, not a running total: a movement under it is spent and the baseline advances past it, because a baseline that only accepted readings move turns a floor into a delay and a delay into a wake every few rounds. What still sees a real workload too small for the floor is shape rather than count: a counter that moves in every one of four consecutive samples is work at any size. Above `1<<20` the write is refused: a floor that high is one no request reaches, so it is the counters' veto switched off by a policy write rather than a looser policy. What the keeper arms, 8192, is set between the two movements it has to separate -- more than one keeper round makes, less than the smallest request makes. |
-| `log_transitions` | `Y` | Log each switch as it happens, with the clock it moved to, the two framebuffer handshake registers around it, why a wake happened when the counters did not explain it (`because idle lease stale`), and how long the register sequence took. On by default: an unlogged switch cannot be attributed to a wattmeter column afterwards, and this is the only record of the switch's own timing. |
+| `log_transitions` | `N` | Print each switch as it happens, with the clock it moved to, the two framebuffer handshake registers around it, why a wake happened when the counters did not explain it (`because idle lease stale`), and how long the register sequence took. Off by default: the kernel log is a small buffer this machine shares with every other module, and a card that switches twice a minute for a day spends it on its own state changes and pushes the boot context out of reach of the next debugging session. `switches`, `declines` and `errors` are the audit, and a switch far slower than a normal one prints whatever this says. |
 
 The keeper's own numbers are not knobs: `interval_s`, `window`, `util_floor_pct`, `power_floor_mw`,
 `clients_veto`, `peer_veto` and `resident_wake_events` live in `common/constants.yaml` under
@@ -275,8 +275,12 @@ by itself cannot tell a card that will not stay down from a governor that is bro
 between the two clocks looks like an active machine and saves nothing.
 
 `switches` counts clock moves the module made in either direction, including the one a pinned
-`mode` or a policy write causes, so the field is what ties a wattmeter column to a line in
-`dmesg`. `declines` is the card saying not yet, or not on this driver, or the governor refusing
+`mode` or a policy write causes. It is the audit rather than a pointer into the log: routine
+switches are not printed, because the kernel log is a small buffer this machine shares with every
+other module and a card that switches twice a minute for a day fills it with its own state changes
+-- so a wattmeter column is read against this counter and the `quiet` beside it, and
+`log_transitions` is what turns the per-switch record on for a session that has to correlate the
+two. `declines` is the card saying not yet, or not on this driver, or the governor refusing
 itself for one of the reasons below, counted one per *saying* rather than one per poll: an unleased
 card answers `-EAGAIN` every poll, so a count of attempts would be a count of the poll loop, growing
 fastest on the healthiest idle card. `errors` is the hardware not confirming something the module
@@ -475,10 +479,12 @@ The failure modes all point the same way: the card keeps its busy clock, and in 
 being usable until somebody intervenes.
 
 - **A refusal is the common answer, not an anomaly.** Every reason in the table above means the
-  card stays at the clock it booted with; `declines` grows and nothing else happens. A given
-  refusal is printed once and then at most every 30 s while it stays the same refusal, and a
-  change of reason prints immediately, so a card that is being used does not fill the journal and
-  a card that has started failing for a new reason is not hidden by the one it is failing for.
+  card stays at the clock it booted with; `declines` grows and nothing else happens. Each distinct
+  reason is printed once per card and not again while the card stays on reasons already said, so a
+  card that is being used does not spend the machine's log on one unchanging sentence and a card
+  that has started failing for a *new* reason is not hidden by the one it is failing for. How often
+  a reason is being answered is `declines`, and the reason in force is the last field of the card's
+  status line.
 - **A refused or absent lease is terminal for the idle decision.** The governor re-asks every poll
   while a card sits at the idle clock, so a keeper that dies wakes the card instead of leaving it
   down. Counters can wake it too, and the two readings disagree in the direction that matters: the
