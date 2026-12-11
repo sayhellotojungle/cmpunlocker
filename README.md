@@ -543,6 +543,12 @@ state is not on the menu here. The memory clock sequence and that table layout b
 repository ports and extends; [Idle HBM power](docs/HBM-PM.md) says what was ported, what was
 changed, and what was measured after the port.
 
+The module is only half of an idle card's draw: so is the SM clock, and CUDA boosts it back on
+every request. Setting `CUDA_DISABLE_PERF_BOOST=1` in the runtime environment — including
+inside containers, where it has to be passed through with `-e` — asks CUDA to keep the clock at
+its default level instead of boosting, which brings the card's frequency down on its own and
+saves power on top of the memory saving this section measures.
+
 `--no-hbm-pm` (or `CMPUNLOCKER_HBM_PM=0`) leaves the key out of the build and the module
 uninstalled, and either one alone is enough to leave a card alone: the governor reads one
 word, reports `refresh access closed`, and the card goes on keeping the clock it has always
